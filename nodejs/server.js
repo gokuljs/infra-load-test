@@ -81,6 +81,17 @@ async function start() {
     await app.close();
     throw error;
   }
+
+  const shutdown = () => {
+    process.off('SIGINT', shutdown);
+    process.off('SIGTERM', shutdown);
+    app.close().catch((error) => {
+      app.log.error({ err: error }, 'server shutdown failed');
+      process.exitCode = 1;
+    });
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
 }
 
 if (require.main === module) {
