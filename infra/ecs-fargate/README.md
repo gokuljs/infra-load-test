@@ -107,7 +107,7 @@ node scripts/load-test.js "$node_url/api/ping" --duration 220 --ramp-up 120 --co
   | tee loadtest/results/nodejs-ramp.log
 ```
 
-Record the healthy target count before each run and let ECS and the ALB return to a comparable baseline between runs. The runner prints five-second UTC failures by connection stage and separates successful-response latency from latency of all attempts. `Peak client requests in flight` includes requests waiting for a socket; it is not the number being processed inside Node.js.
+Record the healthy target count before each run and let ECS and the ALB return to a comparable baseline between runs. The runner prints five-second UTC failures by connection stage and destination IP, plus total successes and failures per destination IP. A comma-separated destination means a connection tried multiple IPs; `unresolved` means no IP could be identified. It also separates successful-response latency from latency of all attempts. `Peak client requests in flight` includes requests waiting for a socket; it is not the number being processed inside Node.js.
 
 The CloudWatch dashboard shows task counts, healthy targets, average and busiest-task CPU and memory, requests per minute, latency percentiles, HTTP and connection errors, ALB capacity utilization, peak LCUs, new and rejected connections, and bytes processed. The per-task CPU graph reads Container Insights logs. The per-task HTTP requests-in-progress graph reads the app's five-second logs and excludes `/healthz`. ALB response time ends when response headers begin; the runner measures the full response. Inspect the same UTC minutes as the runner because a one-minute metric cannot identify the second of a failure.
 

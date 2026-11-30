@@ -50,6 +50,8 @@ test('fixed concurrency runs for a duration and reports actual in-flight request
     assert.match(result.stdout, /Failed: 0/);
     assert.match(result.stdout, /p50=.*p95=.*p99=/);
     assert.match(result.stdout, /Latency, successful responses: p50=.*p95=.*p99=/);
+    assert.match(result.stdout, /Destination IPs, successful responses: \{"127\.0\.0\.1":\d+\}/);
+    assert.match(result.stdout, /Destination IPs, failed attempts: \{\}/);
   });
 });
 
@@ -98,6 +100,21 @@ test('connection refusal is reported as a TCP connect failure', async () => {
   assert.equal(result.code, 1);
   assert.match(result.stdout, /Network errors: \{"ECONNREFUSED":/);
   assert.match(result.stdout, /Failure details: \{"ECONNREFUSED@connect":/);
+  assert.match(result.stdout, /Destination IPs, failed attempts: \{"127\.0\.0\.1":\d+\}/);
+  assert.match(result.stdout, /First TCP connection failures: \[\{"time":"[^"]+","failure":"ECONNREFUSED@connect","destination":"127\.0\.0\.1"\}/);
+});
+
+test('hostname connection failures retain the attempted IP', async () => {
+  const server = http.createServer();
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  await new Promise((resolve) => server.close(resolve));
+  const result = await runLoadTest(`http://localhost:${port}/api/ping`, ['--duration', '1', '--concurrency', '1']);
+  assert.equal(result.code, 1);
+  const line = result.stdout.split('\n').find((entry) => entry.startsWith('Destination IPs, failed attempts: '));
+  const destinations = JSON.parse(line.slice('Destination IPs, failed attempts: '.length));
+  assert.ok(Object.keys(destinations).some((key) => key.includes('127.0.0.1') || key.includes('::1')));
+  assert.ok(!('unresolved' in destinations));
 });
 
 test('client deadline is distinguished from operating-system timeouts', async () => {
@@ -109,6 +126,7 @@ test('client deadline is distinguished from operating-system timeouts', async ()
     assert.equal(result.code, 1);
     assert.match(result.stdout, /Network errors: \{"ETIMEDOUT":1\}/);
     assert.match(result.stdout, /Failure details: \{"ETIMEDOUT@body\(script\)":1\}/);
+    assert.match(result.stdout, /Destination IPs, failed attempts: \{"127\.0\.0\.1":1\}/);
     assert.match(result.stdout, /Latency, successful responses: p50=n\/ams/);
     assert.match(result.stdout, /\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z \| .*client event-loop lag p99/);
   });

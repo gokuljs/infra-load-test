@@ -19,6 +19,9 @@ const usage = [
 const LATENCY_RESOLUTION = 10; // 0.1 millisecond buckets.
 const MAX_LATENCY_MS = 20000;
 const MAX_COUNTER_KEYS = 32;
+const MAX_COUNTER_KEY_LENGTH = 512;
+const MAX_FAILURE_SAMPLES = 8;
+const MAX_ADDRESSES_PER_REQUEST = 8;
 
 class LatencyHistogram {
   constructor() {
@@ -49,7 +52,7 @@ class LatencyHistogram {
 }
 
 function countByKey(counts, key) {
-  const boundedKey = String(key).slice(0, 100);
+  const boundedKey = String(key).slice(0, MAX_COUNTER_KEY_LENGTH);
   if (counts.has(boundedKey)) {
     counts.set(boundedKey, counts.get(boundedKey) + 1);
   } else if (counts.size < MAX_COUNTER_KEYS - 1) {
@@ -61,6 +64,24 @@ function countByKey(counts, key) {
 
 function countsObject(counts) {
   return Object.fromEntries([...counts].sort(([left], [right]) => left.localeCompare(right)));
+}
+
+function attemptedIP(value) {
+  if (typeof value !== 'string') return null;
+  if (net.isIP(value)) return value;
+  if (value.startsWith('[')) {
+    const closing = value.indexOf(']');
+    const ip = value.slice(1, closing);
+    return net.isIP(ip) ? ip : null;
+  }
+  const ip = value.slice(0, value.lastIndexOf(':'));
+  return net.isIP(ip) ? ip : null;
+}
+
+function destinationKey(addresses, stage) {
+  const ips = [...new Set(addresses)].sort();
+  if (ips.length > 0) return ips.join(',');
+  return stage === 'queued' ? 'no socket assigned' : 'unresolved';
 }
 
 async function main() {
@@ -133,6 +154,11 @@ async function main() {
   const errors = new Map();
   const errorDetails = new Map();
   const windowErrorDetails = new Map();
+  const successDestinations = new Map();
+  const failureDestinations = new Map();
+  const windowSuccessDestinations = new Map();
+  const windowFailureDestinations = new Map();
+  const failureSamples = [];
   const phaseCounts = {
     ramp: { completed: 0, succeeded: 0 },
     hold: { completed: 0, succeeded: 0 },
@@ -160,6 +186,28 @@ async function main() {
       let scriptTimedOut = false;
       let settled = false;
       let timeout;
+      let assignedSocket;
+      let connectedIP;
+      const resolvedIPs = new Set();
+      const attemptedIPs = new Set();
+      const addIP = (set, value) => {
+        const ip = attemptedIP(value);
+        if (ip && set.size < MAX_ADDRESSES_PER_REQUEST) set.add(ip);
+      };
+      const destination = (error) => {
+        if (connectedIP) return connectedIP;
+        const automaticAttempts = assignedSocket?.autoSelectFamilyAttemptedAddresses;
+        if (Array.isArray(automaticAttempts) && automaticAttempts.length > 0) {
+          return destinationKey(automaticAttempts.slice(0, MAX_ADDRESSES_PER_REQUEST).map(attemptedIP).filter(Boolean), stage);
+        }
+        if (attemptedIPs.size > 0) return destinationKey(attemptedIPs, stage);
+        const errorIP = attemptedIP(error?.address);
+        if (errorIP) return errorIP;
+        if (resolvedIPs.size === 1) return destinationKey(resolvedIPs, stage);
+        const directIP = attemptedIP(url.hostname);
+        if (directIP) return directIP;
+        return destinationKey([], stage);
+      };
       const finish = (callback, value) => {
         if (settled) return;
         settled = true;
@@ -172,27 +220,35 @@ async function main() {
           : error;
         recorded.stage = stage;
         if (recorded.code === 'ETIMEDOUT') recorded.timeoutSource = scriptTimedOut ? 'script' : 'os';
+        recorded.destination = destination(error);
         finish(reject, recorded);
       };
       const req = client.get(url, { agent }, (res) => {
         stage = 'body';
         res.resume(); // Consume the body so the connection can be reused.
-        res.once('end', () => finish(resolve, res.statusCode));
+        res.once('end', () => finish(resolve, { status: res.statusCode, destination: destination() }));
         res.once('error', fail);
         res.once('close', () => {
           if (!res.complete) fail(Object.assign(new Error('Response closed early'), { code: 'ECONNRESET' }));
         });
       });
       req.once('socket', (socket) => {
+        assignedSocket = socket;
         if (req.reusedSocket) reusedSockets++;
         if (req.reusedSocket || !socket.connecting) {
+          connectedIP = socket.remoteAddress;
           stage = 'headers';
           return;
         }
-        stage = net.isIP(url.hostname) ? 'connect' : 'dns';
-        socket.once('lookup', (error) => { stage = error ? 'dns' : 'connect'; });
+        stage = attemptedIP(url.hostname) ? 'connect' : 'dns';
+        socket.on('lookup', (error, address) => {
+          if (!error) addIP(resolvedIPs, address);
+          stage = error ? 'dns' : 'connect';
+        });
+        socket.on('connectionAttempt', (address) => addIP(attemptedIPs, address));
         socket.once('connect', () => {
           socketConnects++;
+          connectedIP = socket.remoteAddress;
           stage = url.protocol === 'https:' ? 'tls' : 'headers';
         });
         if (url.protocol === 'https:') socket.once('secureConnect', () => { stage = 'headers'; });
@@ -212,15 +268,19 @@ async function main() {
     const before = performance.now();
     const phase = rampUp > 0 && before < rampEnd ? 'ramp' : 'hold';
     try {
-      const status = await get();
+      const { status, destination } = await get();
       countByKey(statuses, status);
       if (status >= 200 && status < 300) succeeded++;
       if (status >= 200 && status < 300) {
+        countByKey(successDestinations, destination);
+        countByKey(windowSuccessDestinations, destination);
         const latency = performance.now() - before;
         successLatency.add(latency);
         phaseSuccessLatency[phase].add(latency);
         phaseCounts[phase].succeeded++;
       } else {
+        countByKey(failureDestinations, destination);
+        countByKey(windowFailureDestinations, destination);
         const detail = `HTTP_${status}@response`;
         countByKey(errorDetails, detail);
         countByKey(windowErrorDetails, detail);
@@ -231,6 +291,12 @@ async function main() {
       countByKey(errors, code);
       countByKey(errorDetails, detail);
       countByKey(windowErrorDetails, detail);
+      const destination = error.destination || 'unresolved';
+      countByKey(failureDestinations, destination);
+      countByKey(windowFailureDestinations, destination);
+      if (failureSamples.length < MAX_FAILURE_SAMPLES && error.stage === 'connect') {
+        failureSamples.push({ time: new Date().toISOString(), failure: detail, destination });
+      }
     }
     allLatency.add(performance.now() - before);
     phaseCounts[phase].completed++;
@@ -320,13 +386,15 @@ async function main() {
     const lagP99 = eventLoopDelay.percentile(99) / 1e6;
     highestEventLoopLagP99 = Math.max(highestEventLoopLagP99, lagP99);
     const rampProgress = rampUp > 0 ? ` | workers ${workersStarted}/${concurrency}` : '';
-    console.log(`${new Date().toISOString()} | ${count} completed | ${rps.toFixed(1)} req/s | ${completed - succeeded} failed | ${inFlight} in flight${rampProgress} | last 5s: ${recentSuccesses} success (${successfulRps.toFixed(1)} successful req/s), ${recentFailures} failed, failures ${JSON.stringify(countsObject(windowErrorDetails))}, TCP connects ${socketConnects - lastSocketConnects}, reused sockets ${reusedSockets - lastReusedSockets}, client event-loop lag p99 ${lagP99.toFixed(1)}ms`);
+    console.log(`${new Date().toISOString()} | ${count} completed | ${rps.toFixed(1)} req/s | ${completed - succeeded} failed | ${inFlight} in flight${rampProgress} | last 5s: ${recentSuccesses} success (${successfulRps.toFixed(1)} successful req/s), ${recentFailures} failed, failures ${JSON.stringify(countsObject(windowErrorDetails))}, destination IPs 2xx ${JSON.stringify(countsObject(windowSuccessDestinations))} failed ${JSON.stringify(countsObject(windowFailureDestinations))}, TCP connects ${socketConnects - lastSocketConnects}, reused sockets ${reusedSockets - lastReusedSockets}, client event-loop lag p99 ${lagP99.toFixed(1)}ms`);
     lastCompleted = completed;
     lastSucceeded = succeeded;
     lastSocketConnects = socketConnects;
     lastReusedSockets = reusedSockets;
     lastTime = now;
     windowErrorDetails.clear();
+    windowSuccessDestinations.clear();
+    windowFailureDestinations.clear();
     eventLoopDelay.reset();
   }, 5000);
 
@@ -361,6 +429,10 @@ async function main() {
   console.log(`Latency, successful responses: p50=${percentile(successLatency, 0.50)}ms p95=${percentile(successLatency, 0.95)}ms p99=${percentile(successLatency, 0.99)}ms`);
   console.log(`HTTP statuses: ${JSON.stringify(countsObject(statuses))} | Network errors: ${JSON.stringify(countsObject(errors))}`);
   console.log(`Failure details: ${JSON.stringify(countsObject(errorDetails))}`);
+  console.log(`Destination IPs, successful responses: ${JSON.stringify(countsObject(successDestinations))}`);
+  console.log(`Destination IPs, failed attempts: ${JSON.stringify(countsObject(failureDestinations))}`);
+  console.log(`First TCP connection failures: ${JSON.stringify(failureSamples)}`);
+  console.log('A comma-separated destination means one request attempted multiple IPs; unresolved means no IP could be identified.');
   console.log(`TCP connections established: ${socketConnects} | Reused sockets assigned: ${reusedSockets} | Highest 5s client event-loop lag p99: ${highestEventLoopLagP99.toFixed(1)}ms`);
   const rampScheduleValid = rampUp === 0 || (rampReachedAt !== undefined && rampReachedAt <= rampEnd + 1000);
   if (rampUp > 0) {
