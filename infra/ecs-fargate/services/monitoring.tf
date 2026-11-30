@@ -197,6 +197,55 @@ resource "aws_cloudwatch_dashboard" "app" {
           ]
         }
       },
+      {
+        type = "metric", x = 0, y = 54, width = 12, height = 6
+        properties = {
+          title  = "Shared ALB capacity utilization (%)"
+          region = var.aws_region
+          period = 60
+          yAxis  = { left = { min = 0, max = 100 } }
+          metrics = [
+            ["AWS/ApplicationELB", "CapacityUtilization", "LoadBalancer", aws_lb.app.arn_suffix, { stat = "Maximum", label = "Available ALB capacity used" }],
+          ]
+        }
+      },
+      {
+        type = "metric", x = 12, y = 54, width = 12, height = 6
+        properties = {
+          title  = "Shared ALB peak LCUs"
+          region = var.aws_region
+          period = 60
+          yAxis  = { left = { min = 0 } }
+          metrics = [
+            ["AWS/ApplicationELB", "PeakLCUs", "LoadBalancer", aws_lb.app.arn_suffix, { stat = "Sum", label = "Peak LCUs" }],
+          ]
+        }
+      },
+      {
+        type = "metric", x = 0, y = 60, width = 12, height = 6
+        properties = {
+          title  = "Shared ALB new and rejected connections per minute"
+          region = var.aws_region
+          period = 60
+          yAxis  = { left = { min = 0 }, right = { min = 0 } }
+          metrics = [
+            ["AWS/ApplicationELB", "NewConnectionCount", "LoadBalancer", aws_lb.app.arn_suffix, { stat = "Sum", label = "New TCP connections" }],
+            ["AWS/ApplicationELB", "RejectedConnectionCount", "LoadBalancer", aws_lb.app.arn_suffix, { stat = "Sum", label = "ALB rejected connections", yAxis = "right" }],
+          ]
+        }
+      },
+      {
+        type = "metric", x = 12, y = 60, width = 12, height = 6
+        properties = {
+          title  = "Shared ALB processed bytes per minute"
+          region = var.aws_region
+          period = 60
+          yAxis  = { left = { min = 0 } }
+          metrics = [
+            ["AWS/ApplicationELB", "ProcessedBytes", "LoadBalancer", aws_lb.app.arn_suffix, { stat = "Sum", label = "Bytes processed" }],
+          ]
+        }
+      },
     ])
   })
 }

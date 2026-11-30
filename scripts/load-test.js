@@ -2,16 +2,66 @@
 
 const http = require('node:http');
 const https = require('node:https');
-const { performance } = require('node:perf_hooks');
+const net = require('node:net');
+const { monitorEventLoopDelay, performance } = require('node:perf_hooks');
 const { setTimeout: sleep } = require('node:timers/promises');
 const { parseArgs } = require('node:util');
 
 const usage = [
   'Usage: node scripts/load-test.js <url> [requests=1000000] [concurrency=50]',
   '       node scripts/load-test.js <url> --duration <seconds> --rate <requests/sec> [--concurrency 50]',
-  '       node scripts/load-test.js <url> --duration <seconds> --concurrency <requests in flight>',
+  '       node scripts/load-test.js <url> --duration <seconds> --concurrency <requests in flight> [--ramp-up <seconds>]',
   'Paced mode uses whole seconds and a rate from 1 to 1000 requests/sec.',
+  'Ramp-up is part of duration and is available only in fixed-concurrency duration mode.',
 ].join('\n');
+
+// A fixed histogram avoids keeping one latency value per request during long tests.
+const LATENCY_RESOLUTION = 10; // 0.1 millisecond buckets.
+const MAX_LATENCY_MS = 20000;
+const MAX_COUNTER_KEYS = 32;
+
+class LatencyHistogram {
+  constructor() {
+    this.buckets = new Uint32Array(MAX_LATENCY_MS * LATENCY_RESOLUTION + 1);
+    this.count = 0;
+  }
+
+  add(milliseconds) {
+    const index = Math.min(Math.floor(milliseconds * LATENCY_RESOLUTION), this.buckets.length - 1);
+    this.buckets[index]++;
+    this.count++;
+  }
+
+  percentile(fraction) {
+    if (this.count === 0) return 'n/a';
+    const rank = Math.ceil(fraction * this.count);
+    let seen = 0;
+    for (let index = 0; index < this.buckets.length; index++) {
+      seen += this.buckets[index];
+      if (seen >= rank) {
+        return index === this.buckets.length - 1
+          ? `>=${MAX_LATENCY_MS.toFixed(2)}`
+          : (index / LATENCY_RESOLUTION).toFixed(2);
+      }
+    }
+    throw new Error('Latency histogram count is inconsistent.');
+  }
+}
+
+function countByKey(counts, key) {
+  const boundedKey = String(key).slice(0, 100);
+  if (counts.has(boundedKey)) {
+    counts.set(boundedKey, counts.get(boundedKey) + 1);
+  } else if (counts.size < MAX_COUNTER_KEYS - 1) {
+    counts.set(boundedKey, 1);
+  } else {
+    counts.set('OTHER', (counts.get('OTHER') || 0) + 1);
+  }
+}
+
+function countsObject(counts) {
+  return Object.fromEntries([...counts].sort(([left], [right]) => left.localeCompare(right)));
+}
 
 async function main() {
   const [target, ...args] = process.argv.slice(2);
@@ -32,6 +82,7 @@ async function main() {
   let concurrency = Number(concurrencyArg);
   let duration;
   let rate;
+  let rampUp = 0;
   if (optionMode) {
     const { values } = parseArgs({
       args,
@@ -39,12 +90,20 @@ async function main() {
         duration: { type: 'string' },
         rate: { type: 'string' },
         concurrency: { type: 'string', default: '50' },
+        'ramp-up': { type: 'string' },
       },
     });
     duration = Number(values.duration);
     concurrency = Number(values.concurrency);
+    rampUp = Number(values['ramp-up'] ?? 0);
     if (!Number.isSafeInteger(duration) || duration < 1) {
       throw new Error('Provide --duration in whole seconds.');
+    }
+    if (!Number.isSafeInteger(rampUp) || rampUp < 0 || rampUp >= duration) {
+      throw new Error('Provide --ramp-up in whole seconds from 0 to less than --duration.');
+    }
+    if (values['ramp-up'] !== undefined && values.rate !== undefined) {
+      throw new Error('--ramp-up is only available in fixed-concurrency duration mode.');
     }
     if (values.rate !== undefined) {
       rate = Number(values.rate);
@@ -64,30 +123,85 @@ async function main() {
 
   const client = url.protocol === 'https:' ? https : http;
   const agent = new client.Agent({ keepAlive: true, maxSockets: concurrency });
-  let latencies = new Float64Array(optionMode && rate === undefined ? 4096 : total);
-  const statuses = {};
-  const errors = {};
+  const allLatency = new LatencyHistogram();
+  const successLatency = new LatencyHistogram();
+  const phaseSuccessLatency = {
+    ramp: new LatencyHistogram(),
+    hold: new LatencyHistogram(),
+  };
+  const statuses = new Map();
+  const errors = new Map();
+  const errorDetails = new Map();
+  const windowErrorDetails = new Map();
+  const phaseCounts = {
+    ramp: { completed: 0, succeeded: 0 },
+    hold: { completed: 0, succeeded: 0 },
+  };
   let started = 0;
   let completed = 0;
   let succeeded = 0;
   let skipped = 0;
   let inFlight = 0;
   let peakInFlight = 0;
+  let workersStarted = 0;
+  let rampReachedAt;
+  let socketConnects = 0;
+  let reusedSockets = 0;
   let stopping = false;
   const begin = performance.now();
+  const deadline = begin + duration * 1000;
+  const rampEnd = begin + rampUp * 1000;
+  const eventLoopDelay = monitorEventLoopDelay({ resolution: 20 });
+  eventLoopDelay.enable();
 
   function get() {
     return new Promise((resolve, reject) => {
+      let stage = 'queued';
+      let scriptTimedOut = false;
+      let settled = false;
+      let timeout;
+      const finish = (callback, value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
+        callback(value);
+      };
+      const fail = (error) => {
+        const recorded = scriptTimedOut && error.code !== 'ETIMEDOUT'
+          ? Object.assign(new Error('Request timed out'), { code: 'ETIMEDOUT' })
+          : error;
+        recorded.stage = stage;
+        if (recorded.code === 'ETIMEDOUT') recorded.timeoutSource = scriptTimedOut ? 'script' : 'os';
+        finish(reject, recorded);
+      };
       const req = client.get(url, { agent }, (res) => {
+        stage = 'body';
         res.resume(); // Consume the body so the connection can be reused.
-        res.once('end', () => resolve(res.statusCode));
-        res.once('error', reject);
+        res.once('end', () => finish(resolve, res.statusCode));
+        res.once('error', fail);
+        res.once('close', () => {
+          if (!res.complete) fail(Object.assign(new Error('Response closed early'), { code: 'ECONNRESET' }));
+        });
       });
-      const timeout = setTimeout(() => {
+      req.once('socket', (socket) => {
+        if (req.reusedSocket) reusedSockets++;
+        if (req.reusedSocket || !socket.connecting) {
+          stage = 'headers';
+          return;
+        }
+        stage = net.isIP(url.hostname) ? 'connect' : 'dns';
+        socket.once('lookup', (error) => { stage = error ? 'dns' : 'connect'; });
+        socket.once('connect', () => {
+          socketConnects++;
+          stage = url.protocol === 'https:' ? 'tls' : 'headers';
+        });
+        if (url.protocol === 'https:') socket.once('secureConnect', () => { stage = 'headers'; });
+      });
+      timeout = setTimeout(() => {
+        scriptTimedOut = true;
         req.destroy(Object.assign(new Error('Request timed out'), { code: 'ETIMEDOUT' }));
       }, 10000);
-      req.once('close', () => clearTimeout(timeout));
-      req.once('error', reject);
+      req.once('error', fail);
     });
   }
 
@@ -96,20 +210,31 @@ async function main() {
     inFlight++;
     peakInFlight = Math.max(peakInFlight, inFlight);
     const before = performance.now();
+    const phase = rampUp > 0 && before < rampEnd ? 'ramp' : 'hold';
     try {
       const status = await get();
-      statuses[status] = (statuses[status] || 0) + 1;
+      countByKey(statuses, status);
       if (status >= 200 && status < 300) succeeded++;
+      if (status >= 200 && status < 300) {
+        const latency = performance.now() - before;
+        successLatency.add(latency);
+        phaseSuccessLatency[phase].add(latency);
+        phaseCounts[phase].succeeded++;
+      } else {
+        const detail = `HTTP_${status}@response`;
+        countByKey(errorDetails, detail);
+        countByKey(windowErrorDetails, detail);
+      }
     } catch (error) {
       const code = error.code || 'UNKNOWN';
-      errors[code] = (errors[code] || 0) + 1;
+      const detail = `${code}@${error.stage || 'unknown'}${error.timeoutSource ? `(${error.timeoutSource})` : ''}`;
+      countByKey(errors, code);
+      countByKey(errorDetails, detail);
+      countByKey(windowErrorDetails, detail);
     }
-    if (completed === latencies.length) {
-      const expanded = new Float64Array(latencies.length * 2);
-      expanded.set(latencies);
-      latencies = expanded;
-    }
-    latencies[completed++] = performance.now() - before;
+    allLatency.add(performance.now() - before);
+    phaseCounts[phase].completed++;
+    completed++;
     inFlight--;
   }
 
@@ -118,8 +243,27 @@ async function main() {
   }
 
   async function durationWorker() {
-    const deadline = begin + duration * 1000;
     while (!stopping && performance.now() < deadline) await attempt();
+  }
+
+  async function runRamped() {
+    const workers = [];
+    const spacing = rampUp * 1000 / Math.max(concurrency - 1, 1);
+    const minimumSpacing = Math.max(1, spacing * 0.75);
+    let previousLaunchAt = begin - minimumSpacing;
+    for (let index = 0; index < concurrency && !stopping; index++) {
+      // Limit catch-up after client lag without accumulating ordinary timer jitter.
+      const scheduled = Math.max(begin + index * spacing, previousLaunchAt + minimumSpacing);
+      while (!stopping && performance.now() < scheduled) {
+        await sleep(Math.min(100, Math.ceil(scheduled - performance.now())));
+      }
+      if (stopping || performance.now() >= deadline) break;
+      workersStarted++;
+      workers.push(durationWorker());
+      previousLaunchAt = performance.now();
+      if (workersStarted === concurrency) rampReachedAt = previousLaunchAt;
+    }
+    await Promise.all(workers);
   }
 
   async function runPaced() {
@@ -156,44 +300,82 @@ async function main() {
   console.log(`Start: ${new Date().toISOString()}`);
   const workload = rate !== undefined
     ? `up to ${rate} req/s for ${duration}s`
-    : optionMode ? `maximum throughput for ${duration}s` : `${total} requests`;
+    : optionMode
+      ? `maximum throughput for ${duration}s${rampUp > 0 ? ` (${rampUp}s ramp, ${duration - rampUp}s hold)` : ''}`
+      : `${total} requests`;
   console.log(`GET ${url.href} | ${workload} | concurrency ${concurrency} | timeout 10s`);
   let lastCompleted = 0;
+  let lastSucceeded = 0;
+  let lastSocketConnects = 0;
+  let lastReusedSockets = 0;
   let lastTime = begin;
+  let highestEventLoopLagP99 = 0;
   const progress = setInterval(() => {
     const now = performance.now();
     const rps = (completed - lastCompleted) / ((now - lastTime) / 1000);
     const count = optionMode ? completed : `${completed}/${total}`;
-    console.log(`${count} completed | ${rps.toFixed(1)} req/s | ${completed - succeeded} failed | ${inFlight} in flight`);
+    const recentSuccesses = succeeded - lastSucceeded;
+    const recentFailures = completed - lastCompleted - recentSuccesses;
+    const successfulRps = recentSuccesses / ((now - lastTime) / 1000);
+    const lagP99 = eventLoopDelay.percentile(99) / 1e6;
+    highestEventLoopLagP99 = Math.max(highestEventLoopLagP99, lagP99);
+    const rampProgress = rampUp > 0 ? ` | workers ${workersStarted}/${concurrency}` : '';
+    console.log(`${new Date().toISOString()} | ${count} completed | ${rps.toFixed(1)} req/s | ${completed - succeeded} failed | ${inFlight} in flight${rampProgress} | last 5s: ${recentSuccesses} success (${successfulRps.toFixed(1)} successful req/s), ${recentFailures} failed, failures ${JSON.stringify(countsObject(windowErrorDetails))}, TCP connects ${socketConnects - lastSocketConnects}, reused sockets ${reusedSockets - lastReusedSockets}, client event-loop lag p99 ${lagP99.toFixed(1)}ms`);
     lastCompleted = completed;
+    lastSucceeded = succeeded;
+    lastSocketConnects = socketConnects;
+    lastReusedSockets = reusedSockets;
     lastTime = now;
+    windowErrorDetails.clear();
+    eventLoopDelay.reset();
   }, 5000);
 
   try {
     if (rate !== undefined) {
       await runPaced();
     } else if (optionMode) {
-      await Promise.all(Array.from({ length: concurrency }, durationWorker));
+      if (rampUp > 0) {
+        await runRamped();
+      } else {
+        workersStarted = concurrency;
+        await Promise.all(Array.from({ length: concurrency }, durationWorker));
+      }
     } else {
       await Promise.all(Array.from({ length: concurrency }, worker));
     }
   } finally {
     clearInterval(progress);
+    eventLoopDelay.disable();
     agent.destroy();
     process.removeListener('SIGINT', stop);
   }
 
   const seconds = (performance.now() - begin) / 1000;
-  const sorted = latencies.subarray(0, completed).sort();
-  const percentile = (p) => completed ? sorted[Math.ceil(p * completed) - 1].toFixed(2) : 'n/a';
+  const percentile = (histogram, p) => histogram.percentile(p);
   console.log(`End: ${new Date().toISOString()}`);
   console.log(`Completed: ${completed} | Success (2xx): ${succeeded} | Failed: ${completed - succeeded}`);
   console.log(`Duration: ${seconds.toFixed(2)}s | Average throughput: ${(completed / seconds).toFixed(1)} req/s`);
   if (rate !== undefined) console.log(`Skipped at concurrency limit: ${skipped}`);
   console.log(`Peak client requests in flight: ${peakInFlight}`);
-  console.log(`Latency, all attempts: p50=${percentile(0.50)}ms p95=${percentile(0.95)}ms p99=${percentile(0.99)}ms`);
-  console.log(`HTTP statuses: ${JSON.stringify(statuses)} | Network errors: ${JSON.stringify(errors)}`);
-  process.exitCode = stopping ? 130 : completed > 0 && completed === succeeded ? 0 : 1;
+  console.log(`Latency, all attempts: p50=${percentile(allLatency, 0.50)}ms p95=${percentile(allLatency, 0.95)}ms p99=${percentile(allLatency, 0.99)}ms`);
+  console.log(`Latency, successful responses: p50=${percentile(successLatency, 0.50)}ms p95=${percentile(successLatency, 0.95)}ms p99=${percentile(successLatency, 0.99)}ms`);
+  console.log(`HTTP statuses: ${JSON.stringify(countsObject(statuses))} | Network errors: ${JSON.stringify(countsObject(errors))}`);
+  console.log(`Failure details: ${JSON.stringify(countsObject(errorDetails))}`);
+  console.log(`TCP connections established: ${socketConnects} | Reused sockets assigned: ${reusedSockets} | Highest 5s client event-loop lag p99: ${highestEventLoopLagP99.toFixed(1)}ms`);
+  const rampScheduleValid = rampUp === 0 || (rampReachedAt !== undefined && rampReachedAt <= rampEnd + 1000);
+  if (rampUp > 0) {
+    console.log(`Ramp target: ${workersStarted}/${concurrency} workers started${rampReachedAt ? ` | full concurrency reached after ${((rampReachedAt - begin) / 1000).toFixed(2)}s` : ' | full concurrency not reached'}`);
+    if (!rampScheduleValid) {
+      console.error('INVALID RAMP: full concurrency was not reached within one second of the scheduled ramp end; do not use the hold results for comparison.');
+    }
+    for (const phase of ['ramp', 'hold']) {
+      const counts = phaseCounts[phase];
+      const phaseSeconds = phase === 'ramp' ? rampUp : duration - rampUp;
+      const histogram = phaseSuccessLatency[phase];
+      console.log(`${phase === 'ramp' ? 'Ramp' : 'Hold'} phase (by request start): ${counts.completed} completed | ${counts.succeeded} success | ${counts.completed - counts.succeeded} failed | ${(counts.succeeded / phaseSeconds).toFixed(1)} successful req/s | success latency p50=${histogram.percentile(0.50)}ms p95=${histogram.percentile(0.95)}ms p99=${histogram.percentile(0.99)}ms`);
+    }
+  }
+  process.exitCode = stopping ? 130 : completed > 0 && completed === succeeded && rampScheduleValid ? 0 : 1;
 }
 
 main().catch((error) => {

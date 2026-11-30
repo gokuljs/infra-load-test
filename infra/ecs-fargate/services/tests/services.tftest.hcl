@@ -161,6 +161,29 @@ run "steady_state" {
     ])
     error_message = "Show latency percentiles, task CPU, and concurrent requests for both apps."
   }
+
+  assert {
+    condition = alltrue([
+      for metric_name, stat in {
+        CapacityUtilization     = "Maximum"
+        PeakLCUs                = "Sum"
+        NewConnectionCount      = "Sum"
+        RejectedConnectionCount = "Sum"
+        ProcessedBytes          = "Sum"
+        } : sum([
+          for widget in jsondecode(aws_cloudwatch_dashboard.app.dashboard_body).widgets : length([
+            for metric in try(widget.properties.metrics, []) : metric
+            if metric[0] == "AWS/ApplicationELB" &&
+            metric[1] == metric_name &&
+            metric[2] == "LoadBalancer" &&
+            metric[3] == aws_lb.app.arn_suffix &&
+            try(metric[4].stat, "") == stat &&
+            try(widget.properties.period, 0) == 60
+          ])
+      ]) == 1
+    ])
+    error_message = "Show ALB capacity, connection, and byte metrics with correct statistics and dimensions."
+  }
 }
 
 run "node_rollout" {

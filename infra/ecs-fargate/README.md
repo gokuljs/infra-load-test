@@ -159,7 +159,7 @@ done | tee loadtest/results/fargate-capacity.log
 
 Check that both services reach four healthy targets and stay at or below four tasks each. Inspect the load runner logs for actual request rate, response status, failures, and latency. The `dashboard_name` Terraform output identifies the CloudWatch dashboard. View scaling history for each service.
 
-The dashboard shows desired, running, pending, and healthy tasks; average and busiest-task CPU and memory; total and per-target requests; p50, p90, p95, and p99 response time; and HTTP and connection errors. The per-task CPU chart reads Container Insights performance logs. The per-task "HTTP requests in progress" chart reads the apps' five-second log samples. Those counts exclude `/healthz` and include only requests that reached an app. The dashboard's response time ends when the target starts sending headers; the load runner measures the full response. CloudWatch data and scaling decisions can lag the load test by a few minutes. The shared TCP connection chart includes idle connections and both services, so it is not an HTTP concurrency count.
+The dashboard shows desired, running, pending, and healthy tasks; average and busiest-task CPU and memory; total and per-target requests; p50, p90, p95, and p99 response time; and HTTP and connection errors. It also shows the shared load balancer's capacity utilization, peak LCUs, new and rejected connections, and processed bytes. The per-task CPU chart reads Container Insights performance logs. The per-task "HTTP requests in progress" chart reads the apps' five-second log samples. Those counts exclude `/healthz` and include only requests that reached an app. The dashboard's response time ends when the target starts sending headers; the load runner measures the full response. CloudWatch data and scaling decisions can lag the load test by a few minutes. The shared TCP connection chart includes idle connections and both services, so it is not an HTTP concurrency count.
 
 To measure how much load the entire service handles after scaling, run this after deploying the updated images and dashboard:
 
@@ -169,6 +169,33 @@ bash scripts/capacity-sweep.sh go
 ```
 
 The script waits for four healthy targets, then tests 32, 64, 128, 256, and 512 concurrent client requests for three minutes each. It prints achieved requests per second, latency percentiles, HTTP statuses, and network errors. It stops at the first failed stage and reports the highest stage with zero failures. That result is a tested lower bound for this endpoint and client, not a fixed capacity limit. Client concurrency can exceed the number of requests in progress inside the apps because it includes network and load-balancer time. Run each service separately to avoid one service's load affecting the other.
+
+### Compare sudden and gradual load
+
+The fixed-concurrency runner starts every worker immediately by default. Use `--ramp-up` to spread worker starts evenly over the specified number of seconds. `--duration` includes the ramp, so the second command below ramps for 120 seconds and then holds 4,000 workers for 100 seconds. Run from the repository root:
+
+```sh
+node_url=$(terraform -chdir=infra/ecs-fargate/services output -json service_urls | jq -er .nodejs)
+mkdir -p loadtest/results
+set -o pipefail
+node scripts/load-test.js "$node_url/api/ping" --duration 100 --concurrency 4000 \
+  | tee loadtest/results/nodejs-instant-1.log
+node scripts/load-test.js "$node_url/api/ping" --duration 220 --ramp-up 120 --concurrency 4000 \
+  | tee loadtest/results/nodejs-ramp-1.log
+```
+
+Before each run, record the healthy Node.js target count and the dashboard's latest ALB capacity utilization. Let the ALB and ECS return to a comparable baseline between runs, then repeat in reverse order:
+
+```sh
+node scripts/load-test.js "$node_url/api/ping" --duration 220 --ramp-up 120 --concurrency 4000 \
+  | tee loadtest/results/nodejs-ramp-2.log
+node scripts/load-test.js "$node_url/api/ping" --duration 100 --concurrency 4000 \
+  | tee loadtest/results/nodejs-instant-2.log
+```
+
+Compare the **full-concurrency hold** of the ramped runs with the instant runs. The runner reports five-second failure causes and successful-request latency separately from all-attempt latency. Match those UTC timestamps to one-minute ALB capacity and connection graphs; a one-minute 100% capacity point cannot identify the exact second of a failure.
+
+An instant run failing while a ramped run succeeds, with ALB capacity at 100% only for the instant run, supports a burst-capacity explanation. It does not prove that the ALB caused the failures: both runs use the same local load generator and network path. A second load generator in AWS would be needed to isolate that path. Do not treat completed requests per second as successful throughput when failures occur.
 
 ```sh
 for service in "$node_service" "$go_service"; do
