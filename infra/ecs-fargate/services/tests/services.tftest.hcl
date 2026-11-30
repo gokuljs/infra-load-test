@@ -63,7 +63,6 @@ override_data {
 variables {
   aws_region     = "us-east-1"
   aws_account_id = "123456789012"
-  client_cidrs   = ["192.0.2.1/32"]
   image_digests = {
     nodejs = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     go     = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -128,12 +127,9 @@ run "steady_state" {
       toset([for subnet in aws_subnet.app : subnet.availability_zone]) == toset(["us-east-1a", "us-east-1b"]) &&
       output.service_urls.nodejs == "http://mock.example.com" &&
       output.service_urls.go == "http://mock.example.com:8080" &&
-      length(aws_vpc_security_group_ingress_rule.client) == 2 &&
-      aws_vpc_security_group_ingress_rule.client["nodejs/192.0.2.1/32"].from_port == 80 &&
-      aws_vpc_security_group_ingress_rule.client["go/192.0.2.1/32"].from_port == 8080 &&
       aws_vpc_security_group_ingress_rule.task_from_alb.referenced_security_group_id == aws_security_group.alb.id
     )
-    error_message = "Expose both services on the allowlisted ALB across two zones."
+    error_message = "Expose both services through the ALB across two zones and restrict task ingress to the ALB."
   }
 
   assert {
@@ -186,12 +182,20 @@ run "node_rollout" {
   }
 }
 
-run "reject_open_ingress" {
+run "public_ingress" {
   command = plan
 
-  variables {
-    client_cidrs = ["0.0.0.0/0"]
+  assert {
+    condition = (
+      aws_lb.app.internal == false &&
+      toset(keys(aws_vpc_security_group_ingress_rule.client)) == toset(["nodejs", "go"]) &&
+      aws_vpc_security_group_ingress_rule.client["nodejs"].cidr_ipv4 == "0.0.0.0/0" &&
+      aws_vpc_security_group_ingress_rule.client["nodejs"].from_port == 80 &&
+      aws_vpc_security_group_ingress_rule.client["nodejs"].to_port == 80 &&
+      aws_vpc_security_group_ingress_rule.client["go"].cidr_ipv4 == "0.0.0.0/0" &&
+      aws_vpc_security_group_ingress_rule.client["go"].from_port == 8080 &&
+      aws_vpc_security_group_ingress_rule.client["go"].to_port == 8080
+    )
+    error_message = "Allow public HTTP ingress to Node.js on port 80 and Go on port 8080."
   }
-
-  expect_failures = [var.client_cidrs]
 }

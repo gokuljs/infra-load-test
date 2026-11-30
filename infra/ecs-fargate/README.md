@@ -1,6 +1,6 @@
 # Disposable ECS Fargate stack
 
-Two on-demand ECS services share an internet-facing HTTP load balancer. Use its AWS hostname on port 80 for Node.js and port 8080 for Go. Both expose the same API paths. The load balancer admits only the configured client CIDRs. Tasks have public IPv4 addresses for outbound HTTPS to ECR and CloudWatch, and accept inbound traffic on port 3000 only from the load balancer.
+Two on-demand ECS services share a public HTTP load balancer. Use its AWS hostname on port 80 for Node.js and port 8080 for Go. Both expose the same API paths. Anyone can reach these test endpoints. Tasks have public IPv4 addresses for outbound HTTPS to ECR and CloudWatch, and accept inbound traffic on port 3000 only from the load balancer.
 
 | Service | Idle minimum | Maximum | Task size |
 | --- | ---: | ---: | --- |
@@ -11,12 +11,11 @@ Each service tracks its own load balancer requests, targeting 600 requests per t
 
 ## First deployment
 
-Run the commands from the repository root in Bash or Zsh with Terraform 1.10+, AWS CLI v2, Docker with Buildx, Node.js, and jq. Terraform defaults to the Bootstrap lab account in `us-east-1`. Select your AWS profile if needed and set your load generator's public IPv4 CIDR. Use a `/32` for a single address.
+Run the commands from the repository root in Bash or Zsh with Terraform 1.10+, AWS CLI v2, Docker with Buildx, Node.js, and jq. Terraform defaults to the Bootstrap lab account in `us-east-1`. Select your AWS profile if needed.
 
 ```sh
 # export AWS_PROFILE=your-lab-profile
 export AWS_PAGER=''
-export TF_VAR_client_cidrs='["203.0.113.10/32"]'
 export TF_VAR_node_rollout=false
 
 aws sts get-caller-identity --region "${TF_VAR_aws_region:-us-east-1}" --query Account --output text
@@ -51,8 +50,6 @@ Run these commands from the repository root. Warm Node.js to two healthy tasks b
 
 ```sh
 stack=infra/ecs-fargate/services
-client_ip=$(curl -4fsS https://checkip.amazonaws.com)
-export TF_VAR_client_cidrs="[\"${client_ip}/32\"]"
 export TF_VAR_image_digests="$(terraform -chdir="$stack" output -json image_digests)"
 export TF_VAR_node_rollout=true
 cluster=$(terraform -chdir="$stack" output -raw cluster_name)
@@ -136,7 +133,7 @@ curl -fsS "$go_url/healthz"
 show_capacity
 ```
 
-Wait for one healthy Node.js task and two healthy Go tasks. From the allowlisted client, send 60 requests per second to each service for 10 minutes.
+Wait for one healthy Node.js task and two healthy Go tasks. Send 60 requests per second to each service for 10 minutes.
 
 ```sh
 mkdir -p loadtest/results
@@ -164,7 +161,7 @@ Check that both services reach four healthy targets and stay at or below four ta
 
 The dashboard shows desired, running, pending, and healthy tasks; average and busiest-task CPU and memory; total and per-target requests; p50, p90, p95, and p99 response time; and HTTP and connection errors. The per-task CPU chart reads Container Insights performance logs. The per-task "HTTP requests in progress" chart reads the apps' five-second log samples. Those counts exclude `/healthz` and include only requests that reached an app. The dashboard's response time ends when the target starts sending headers; the load runner measures the full response. CloudWatch data and scaling decisions can lag the load test by a few minutes. The shared TCP connection chart includes idle connections and both services, so it is not an HTTP concurrency count.
 
-To measure how much load the entire service handles after scaling, run this from the allowlisted client after deploying the updated images and dashboard:
+To measure how much load the entire service handles after scaling, run this after deploying the updated images and dashboard:
 
 ```sh
 bash scripts/capacity-sweep.sh nodejs
@@ -244,7 +241,7 @@ ECS automatically attempts to roll back a failed release to the last completed d
 
 ## Teardown
 
-Stop the load generators and save the results you want to keep. With the same profile, region, account, CIDRs, and image digests, review and apply each destroy plan in order.
+Stop the load generators and save the results you want to keep. With the same profile, region, account, and image digests, review and apply each destroy plan in order.
 
 ```sh
 terraform -chdir=infra/ecs-fargate/services plan -destroy -out=destroy.tfplan

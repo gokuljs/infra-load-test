@@ -53,7 +53,7 @@ The package lockfile pins `light-my-request` to a Node.js 20-compatible release;
 
 ## ECS Fargate test deployment
 
-Deploy both services to an allowlisted HTTP load balancer. Node.js starts with one task and Go starts with two. Each service can scale to four. The runbook covers deployment, load testing, and teardown. [ECS Fargate runbook](infra/ecs-fargate/README.md)
+Deploy both services to a public HTTP load balancer. Node.js starts with one task and Go starts with two. Each service can scale to four. The runbook covers deployment, load testing, and teardown. [ECS Fargate runbook](infra/ecs-fargate/README.md)
 
 ## AWS lab deployment
 

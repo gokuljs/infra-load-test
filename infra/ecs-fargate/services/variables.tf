@@ -17,22 +17,6 @@ variable "aws_account_id" {
   }
 }
 
-variable "client_cidrs" {
-  description = "IPv4 CIDRs allowed to reach the test load balancer."
-  type        = set(string)
-  nullable    = false
-
-  validation {
-    condition = length(var.client_cidrs) > 0 && alltrue([
-      for cidr in var.client_cidrs : try(
-        can(cidrnetmask(cidr)) && cidrhost(cidr, 0) == split("/", cidr)[0] && !endswith(cidr, "/0"),
-        false,
-      )
-    ])
-    error_message = "Provide at least one canonical IPv4 client CIDR narrower than /0."
-  }
-}
-
 variable "image_digests" {
   description = "ECR image digests keyed by nodejs and go."
   type        = map(string)

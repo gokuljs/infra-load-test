@@ -62,16 +62,13 @@ resource "aws_security_group" "task" {
 }
 
 resource "aws_vpc_security_group_ingress_rule" "client" {
-  for_each = {
-    for pair in setproduct(toset(keys(local.apps)), var.client_cidrs) :
-    "${pair[0]}/${pair[1]}" => { port = local.apps[pair[0]].listener_port, cidr = pair[1] }
-  }
+  for_each = local.apps
 
   security_group_id = aws_security_group.alb.id
-  cidr_ipv4         = each.value.cidr
+  cidr_ipv4         = "0.0.0.0/0"
   ip_protocol       = "tcp"
-  from_port         = each.value.port
-  to_port           = each.value.port
+  from_port         = each.value.listener_port
+  to_port           = each.value.listener_port
 }
 
 resource "aws_vpc_security_group_egress_rule" "alb_to_task" {
