@@ -1,0 +1,16 @@
+variable "aws_region" {
+  description = "AWS region for the Fargate test registry."
+  type        = string
+  nullable    = false
+}
+
+variable "aws_account_id" {
+  description = "AWS account authorized to host the Fargate test registry."
+  type        = string
+  nullable    = false
+
+  validation {
+    condition     = can(regex("^[0-9]{12}$", var.aws_account_id))
+    error_message = "Provide a 12-digit AWS account ID."
+  }
+}

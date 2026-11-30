@@ -1,6 +1,6 @@
 # Node.js vs Go HTTP experiments
 
-This repository will compare separate Node.js and Go HTTP servers using the same request workloads. The Node.js server comes first; Go code and measured results will be added later.
+This repository compares separate Node.js and Go HTTP servers using the same request workloads.
 
 ## Node.js server
 
@@ -12,11 +12,22 @@ npm ci
 npm start
 ```
 
-It listens on `127.0.0.1:3000` by default. Set `HOST` and `PORT` to change the bind address, for example `HOST=0.0.0.0 PORT=3001 npm start`. Request logging is disabled so it does not add work to each request. Run the route tests with `npm test` from `nodejs/`.
+It listens on `127.0.0.1:3000` by default. Set `HOST` and `PORT` to change the bind address. Use `LOG_LEVEL=warn` to keep warnings and errors during a load test. Run the route tests with `npm test` from `nodejs/`.
+
+## Go server
+
+The Go server in [`go/`](go/) requires Go 1.26 or newer. It uses the same `HOST` and `PORT` settings and defaults. From the repository root:
+
+```sh
+cd go
+PORT=3001 go run .
+```
+
+Run its tests with `go test ./...` from `go/`.
 
 ## Endpoint contract
 
-These fixed responses define the initial workloads for a later Go server. `/healthz` is a readiness check, not a benchmark workload.
+Both servers use these fixed responses. Use `/healthz` for readiness and the `/api/` routes for benchmarks.
 
 | Method | Path | Success response |
 | --- | --- | --- |
@@ -39,6 +50,10 @@ curl -H 'content-type: application/json' -d '{"message":"hello"}' http://127.0.0
 ```
 
 The package lockfile pins `light-my-request` to a Node.js 20-compatible release; newer releases pull a `cookie` version that requires Node.js 22. No throughput or capacity claim is made before a workload and environment are measured and recorded.
+
+## ECS Fargate test deployment
+
+Deploy both services to an allowlisted HTTP load balancer. Node.js starts with one task and Go starts with two. Each service can scale to four. The runbook covers deployment, load testing, and teardown. [ECS Fargate runbook](infra/ecs-fargate/README.md)
 
 ## AWS lab deployment
 
