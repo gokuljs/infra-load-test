@@ -158,7 +158,7 @@ resource "aws_cloudwatch_dashboard" "app" {
             title  = "${name} CPU utilization by task"
             region = var.aws_region
             view   = "timeSeries"
-            query  = "SOURCE '${aws_cloudwatch_log_group.performance.name}' | filter Type = \"Task\" and TaskDefinitionFamily = \"${local.name}-${name}\" and CpuReserved > 0 | fields CpuUtilized * 100 / CpuReserved as CPUPercent | stats max(CPUPercent) as CPUPercent by bin(1m), TaskId"
+            query  = "SOURCE '${aws_cloudwatch_log_group.performance.name}' | filter Type = \"Task\" and TaskDefinitionFamily = \"${local.name}-${name}\" and CpuReserved > 0 | fields CpuUtilized * 100 / CpuReserved as CPUPercentSample | stats max(CPUPercentSample) as CPUPercent by bin(1m), TaskId"
           }
         },
         {
