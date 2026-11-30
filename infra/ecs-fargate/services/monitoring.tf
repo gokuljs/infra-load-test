@@ -64,51 +64,116 @@ resource "aws_cloudwatch_metric_alarm" "alb_5xx" {
 resource "aws_cloudwatch_dashboard" "app" {
   dashboard_name = local.name
   dashboard_body = jsonencode({
+    start          = "-PT1H"
+    periodOverride = "inherit"
     widgets = concat(flatten([
       for row, name in ["nodejs", "go"] : [
         {
-          type = "metric", x = 0, y = row * 6, width = 8, height = 6
+          type = "metric", x = 0, y = row * 24, width = 12, height = 6
           properties = {
-            title  = "${name} tasks"
+            title  = "${name} tasks and healthy targets"
             region = var.aws_region
             period = 60
             yAxis  = { left = { min = 0 } }
             metrics = [
-              ["ECS/ContainerInsights", "DesiredTaskCount", "ClusterName", aws_ecs_cluster.app.name, "ServiceName", aws_ecs_service.app[name].name],
-              ["ECS/ContainerInsights", "RunningTaskCount", "ClusterName", aws_ecs_cluster.app.name, "ServiceName", aws_ecs_service.app[name].name],
+              ["ECS/ContainerInsights", "DesiredTaskCount", "ClusterName", aws_ecs_cluster.app.name, "ServiceName", aws_ecs_service.app[name].name, { stat = "Maximum", label = "Desired tasks" }],
+              ["ECS/ContainerInsights", "RunningTaskCount", "ClusterName", aws_ecs_cluster.app.name, "ServiceName", aws_ecs_service.app[name].name, { stat = "Maximum", label = "Running tasks" }],
+              ["ECS/ContainerInsights", "PendingTaskCount", "ClusterName", aws_ecs_cluster.app.name, "ServiceName", aws_ecs_service.app[name].name, { stat = "Maximum", label = "Pending tasks" }],
+              ["AWS/ApplicationELB", "HealthyHostCount", "LoadBalancer", aws_lb.app.arn_suffix, "TargetGroup", aws_lb_target_group.app[name].arn_suffix, { stat = "Minimum", label = "Healthy targets" }],
             ]
           }
         },
         {
-          type = "metric", x = 8, y = row * 6, width = 8, height = 6
+          type = "metric", x = 12, y = row * 24, width = 12, height = 6
           properties = {
-            title  = "${name} traffic and healthy targets"
+            title  = "${name} CPU and memory utilization"
             region = var.aws_region
             period = 60
-            yAxis  = { left = { min = 0 }, right = { min = 0 } }
+            yAxis  = { left = { min = 0, max = 100 } }
             metrics = [
-              ["AWS/ApplicationELB", "HealthyHostCount", "LoadBalancer", aws_lb.app.arn_suffix, "TargetGroup", aws_lb_target_group.app[name].arn_suffix, { stat = "Minimum" }],
-              ["AWS/ApplicationELB", "RequestCountPerTarget", "LoadBalancer", aws_lb.app.arn_suffix, "TargetGroup", aws_lb_target_group.app[name].arn_suffix, { stat = "Sum", yAxis = "right" }],
+              ["AWS/ECS", "CPUUtilization", "ClusterName", aws_ecs_cluster.app.name, "ServiceName", aws_ecs_service.app[name].name, { stat = "Average", label = "CPU average" }],
+              ["AWS/ECS", "CPUUtilization", "ClusterName", aws_ecs_cluster.app.name, "ServiceName", aws_ecs_service.app[name].name, { stat = "Maximum", label = "CPU busiest task" }],
+              ["AWS/ECS", "MemoryUtilization", "ClusterName", aws_ecs_cluster.app.name, "ServiceName", aws_ecs_service.app[name].name, { stat = "Average", label = "Memory average" }],
+              ["AWS/ECS", "MemoryUtilization", "ClusterName", aws_ecs_cluster.app.name, "ServiceName", aws_ecs_service.app[name].name, { stat = "Maximum", label = "Memory busiest task" }],
             ]
           }
         },
         {
-          type = "metric", x = 16, y = row * 6, width = 8, height = 6
+          type = "metric", x = 0, y = row * 24 + 6, width = 12, height = 6
           properties = {
-            title  = "${name} latency and target errors"
+            title  = "${name} total requests per minute"
             region = var.aws_region
             period = 60
-            yAxis  = { left = { min = 0 }, right = { min = 0 } }
+            yAxis  = { left = { min = 0 } }
             metrics = [
-              ["AWS/ApplicationELB", "TargetResponseTime", "LoadBalancer", aws_lb.app.arn_suffix, "TargetGroup", aws_lb_target_group.app[name].arn_suffix, { stat = "p95" }],
-              ["AWS/ApplicationELB", "HTTPCode_Target_5XX_Count", "LoadBalancer", aws_lb.app.arn_suffix, "TargetGroup", aws_lb_target_group.app[name].arn_suffix, { stat = "Sum", yAxis = "right" }],
+              ["AWS/ApplicationELB", "RequestCount", "LoadBalancer", aws_lb.app.arn_suffix, "TargetGroup", aws_lb_target_group.app[name].arn_suffix, { stat = "Sum", label = "Requests" }],
             ]
+          }
+        },
+        {
+          type = "metric", x = 12, y = row * 24 + 6, width = 12, height = 6
+          properties = {
+            title       = "${name} requests per healthy target per minute"
+            region      = var.aws_region
+            period      = 60
+            yAxis       = { left = { min = 0 } }
+            annotations = { horizontal = [{ value = local.requests_per_minute, label = "Scaling target per task" }] }
+            metrics = [
+              ["AWS/ApplicationELB", "RequestCountPerTarget", "LoadBalancer", aws_lb.app.arn_suffix, "TargetGroup", aws_lb_target_group.app[name].arn_suffix, { stat = "Sum", label = "Requests per target" }],
+            ]
+          }
+        },
+        {
+          type = "metric", x = 0, y = row * 24 + 12, width = 12, height = 6
+          properties = {
+            title  = "${name} target response time"
+            region = var.aws_region
+            period = 60
+            yAxis  = { left = { min = 0 } }
+            metrics = [
+              ["AWS/ApplicationELB", "TargetResponseTime", "LoadBalancer", aws_lb.app.arn_suffix, "TargetGroup", aws_lb_target_group.app[name].arn_suffix, { stat = "p50", label = "p50" }],
+              ["AWS/ApplicationELB", "TargetResponseTime", "LoadBalancer", aws_lb.app.arn_suffix, "TargetGroup", aws_lb_target_group.app[name].arn_suffix, { stat = "p90", label = "p90" }],
+              ["AWS/ApplicationELB", "TargetResponseTime", "LoadBalancer", aws_lb.app.arn_suffix, "TargetGroup", aws_lb_target_group.app[name].arn_suffix, { stat = "p95", label = "p95" }],
+              ["AWS/ApplicationELB", "TargetResponseTime", "LoadBalancer", aws_lb.app.arn_suffix, "TargetGroup", aws_lb_target_group.app[name].arn_suffix, { stat = "p99", label = "p99" }],
+            ]
+          }
+        },
+        {
+          type = "metric", x = 12, y = row * 24 + 12, width = 12, height = 6
+          properties = {
+            title  = "${name} target errors per minute"
+            region = var.aws_region
+            period = 60
+            yAxis  = { left = { min = 0 } }
+            metrics = [
+              ["AWS/ApplicationELB", "HTTPCode_Target_4XX_Count", "LoadBalancer", aws_lb.app.arn_suffix, "TargetGroup", aws_lb_target_group.app[name].arn_suffix, { stat = "Sum", label = "Target 4xx" }],
+              ["AWS/ApplicationELB", "HTTPCode_Target_5XX_Count", "LoadBalancer", aws_lb.app.arn_suffix, "TargetGroup", aws_lb_target_group.app[name].arn_suffix, { stat = "Sum", label = "Target 5xx" }],
+              ["AWS/ApplicationELB", "TargetConnectionErrorCount", "LoadBalancer", aws_lb.app.arn_suffix, "TargetGroup", aws_lb_target_group.app[name].arn_suffix, { stat = "Sum", label = "Target connection errors" }],
+            ]
+          }
+        },
+        {
+          type = "log", x = 0, y = row * 24 + 18, width = 12, height = 6
+          properties = {
+            title  = "${name} CPU utilization by task"
+            region = var.aws_region
+            view   = "timeSeries"
+            query  = "SOURCE '${aws_cloudwatch_log_group.performance.name}' | filter Type = \"Task\" and TaskDefinitionFamily = \"${local.name}-${name}\" and CpuReserved > 0 | fields CpuUtilized * 100 / CpuReserved as CPUPercent | stats max(CPUPercent) as CPUPercent by bin(1m), TaskId"
+          }
+        },
+        {
+          type = "log", x = 12, y = row * 24 + 18, width = 12, height = 6
+          properties = {
+            title  = "${name} peak HTTP requests in progress by task"
+            region = var.aws_region
+            view   = "timeSeries"
+            query  = "SOURCE '${aws_cloudwatch_log_group.app[name].name}' | filter kind = \"inflight\" | stats max(peak) as PeakInFlight by bin(10s), @logStream"
           }
         },
       ]
       ]), [
       {
-        type = "metric", x = 0, y = 12, width = 24, height = 6
+        type = "metric", x = 0, y = 48, width = 12, height = 6
         properties = {
           title  = "Shared load balancer errors"
           region = var.aws_region
@@ -117,6 +182,18 @@ resource "aws_cloudwatch_dashboard" "app" {
           yAxis  = { left = { min = 0 } }
           metrics = [
             ["AWS/ApplicationELB", "HTTPCode_ELB_5XX_Count", "LoadBalancer", aws_lb.app.arn_suffix],
+          ]
+        }
+      },
+      {
+        type = "metric", x = 12, y = 48, width = 12, height = 6
+        properties = {
+          title  = "Shared TCP connections for Node.js and Go, including idle"
+          region = var.aws_region
+          period = 60
+          yAxis  = { left = { min = 0 } }
+          metrics = [
+            ["AWS/ApplicationELB", "ActiveConnectionCount", "LoadBalancer", aws_lb.app.arn_suffix, { stat = "Sum", label = "Active TCP connections" }],
           ]
         }
       },

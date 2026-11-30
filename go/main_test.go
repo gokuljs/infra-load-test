@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -81,5 +83,62 @@ func TestListenAddress(t *testing.T) {
 		if _, err := listenAddress("", port); err == nil {
 			t.Errorf("accepted invalid port %q", port)
 		}
+	}
+}
+
+func TestInflightMetrics(t *testing.T) {
+	metrics := &inflightMetrics{}
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	done := make(chan struct{}, 2)
+	handler := metrics.wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		entered <- struct{}{}
+		<-release
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	for range 2 {
+		go func() {
+			handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/api/ping", nil))
+			done <- struct{}{}
+		}()
+	}
+	<-entered
+	<-entered
+	assertInflightSample(t, metrics, 2, 2)
+
+	release <- struct{}{}
+	<-done
+	assertInflightSample(t, metrics, 1, 2)
+
+	release <- struct{}{}
+	<-done
+	assertInflightSample(t, metrics, 0, 1)
+	assertInflightSample(t, metrics, 0, 0)
+}
+
+func TestInflightMetricsExcludeHealthCheck(t *testing.T) {
+	metrics := &inflightMetrics{}
+	handler := metrics.wrap(newHandler())
+	handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	assertInflightSample(t, metrics, 0, 0)
+}
+
+func assertInflightSample(t *testing.T, metrics *inflightMetrics, current, peak int) {
+	t.Helper()
+	var output bytes.Buffer
+	if err := metrics.writeJSON(&output); err != nil {
+		t.Fatalf("write JSON sample: %v", err)
+	}
+	var sample struct {
+		Kind    string `json:"kind"`
+		Current int    `json:"current"`
+		Peak    int    `json:"peak"`
+	}
+	if err := json.Unmarshal(output.Bytes(), &sample); err != nil {
+		t.Fatalf("decode JSON sample: %v", err)
+	}
+	if sample.Kind != "inflight" || sample.Current != current || sample.Peak != peak {
+		t.Errorf("sample = %+v, want kind=inflight current=%d peak=%d", sample, current, peak)
 	}
 }

@@ -9,6 +9,7 @@ const { parseArgs } = require('node:util');
 const usage = [
   'Usage: node scripts/load-test.js <url> [requests=1000000] [concurrency=50]',
   '       node scripts/load-test.js <url> --duration <seconds> --rate <requests/sec> [--concurrency 50]',
+  '       node scripts/load-test.js <url> --duration <seconds> --concurrency <requests in flight>',
   'Paced mode uses whole seconds and a rate from 1 to 1000 requests/sec.',
 ].join('\n');
 
@@ -25,13 +26,13 @@ async function main() {
     throw new Error('Use an HTTP(S) URL.');
   }
 
-  const paced = args.some((arg) => arg.startsWith('--'));
+  const optionMode = args.some((arg) => arg.startsWith('--'));
   const [countArg = '1000000', concurrencyArg = '50'] = args;
   let total = Number(countArg);
   let concurrency = Number(concurrencyArg);
   let duration;
   let rate;
-  if (paced) {
+  if (optionMode) {
     const { values } = parseArgs({
       args,
       options: {
@@ -41,28 +42,37 @@ async function main() {
       },
     });
     duration = Number(values.duration);
-    rate = Number(values.rate);
-    total = rate * duration;
     concurrency = Number(values.concurrency);
-    if (!Number.isSafeInteger(duration) || duration < 1 ||
-        !Number.isSafeInteger(rate) || rate < 1 || rate > 1000) {
-      throw new Error('Provide --duration in whole seconds and --rate from 1 to 1000 requests/sec.');
+    if (!Number.isSafeInteger(duration) || duration < 1) {
+      throw new Error('Provide --duration in whole seconds.');
+    }
+    if (values.rate !== undefined) {
+      rate = Number(values.rate);
+      if (!Number.isSafeInteger(rate) || rate < 1 || rate > 1000) {
+        throw new Error('Provide --rate from 1 to 1000 requests/sec.');
+      }
+      total = rate * duration;
     }
   }
-  if (!Number.isSafeInteger(total) || total < 1 || !Number.isSafeInteger(concurrency) || concurrency < 1) {
+  if ((rate !== undefined || !optionMode) && (!Number.isSafeInteger(total) || total < 1)) {
+    throw new Error('Use a positive integer for requests.');
+  }
+  if (!Number.isSafeInteger(concurrency) || concurrency < 1) {
     throw new Error('Use positive integers for requests and concurrency.');
   }
-  concurrency = Math.min(concurrency, total);
+  if (rate !== undefined || !optionMode) concurrency = Math.min(concurrency, total);
 
   const client = url.protocol === 'https:' ? https : http;
   const agent = new client.Agent({ keepAlive: true, maxSockets: concurrency });
-  const latencies = new Float64Array(total); // About 8 MB for one million attempts.
+  let latencies = new Float64Array(optionMode && rate === undefined ? 4096 : total);
   const statuses = {};
   const errors = {};
   let started = 0;
   let completed = 0;
   let succeeded = 0;
   let skipped = 0;
+  let inFlight = 0;
+  let peakInFlight = 0;
   let stopping = false;
   const begin = performance.now();
 
@@ -83,6 +93,8 @@ async function main() {
 
   async function attempt() {
     started++;
+    inFlight++;
+    peakInFlight = Math.max(peakInFlight, inFlight);
     const before = performance.now();
     try {
       const status = await get();
@@ -92,11 +104,22 @@ async function main() {
       const code = error.code || 'UNKNOWN';
       errors[code] = (errors[code] || 0) + 1;
     }
+    if (completed === latencies.length) {
+      const expanded = new Float64Array(latencies.length * 2);
+      expanded.set(latencies);
+      latencies = expanded;
+    }
     latencies[completed++] = performance.now() - before;
+    inFlight--;
   }
 
   async function worker() {
     while (!stopping && started < total) await attempt();
+  }
+
+  async function durationWorker() {
+    const deadline = begin + duration * 1000;
+    while (!stopping && performance.now() < deadline) await attempt();
   }
 
   async function runPaced() {
@@ -131,22 +154,26 @@ async function main() {
   };
   process.once('SIGINT', stop);
   console.log(`Start: ${new Date().toISOString()}`);
-  const workload = paced ? `up to ${rate} req/s for ${duration}s` : `${total} requests`;
+  const workload = rate !== undefined
+    ? `up to ${rate} req/s for ${duration}s`
+    : optionMode ? `maximum throughput for ${duration}s` : `${total} requests`;
   console.log(`GET ${url.href} | ${workload} | concurrency ${concurrency} | timeout 10s`);
   let lastCompleted = 0;
   let lastTime = begin;
   const progress = setInterval(() => {
     const now = performance.now();
     const rps = (completed - lastCompleted) / ((now - lastTime) / 1000);
-    const count = paced ? completed : `${completed}/${total}`;
-    console.log(`${count} completed | ${rps.toFixed(1)} req/s | ${completed - succeeded} failed`);
+    const count = optionMode ? completed : `${completed}/${total}`;
+    console.log(`${count} completed | ${rps.toFixed(1)} req/s | ${completed - succeeded} failed | ${inFlight} in flight`);
     lastCompleted = completed;
     lastTime = now;
   }, 5000);
 
   try {
-    if (paced) {
+    if (rate !== undefined) {
       await runPaced();
+    } else if (optionMode) {
+      await Promise.all(Array.from({ length: concurrency }, durationWorker));
     } else {
       await Promise.all(Array.from({ length: concurrency }, worker));
     }
@@ -162,7 +189,8 @@ async function main() {
   console.log(`End: ${new Date().toISOString()}`);
   console.log(`Completed: ${completed} | Success (2xx): ${succeeded} | Failed: ${completed - succeeded}`);
   console.log(`Duration: ${seconds.toFixed(2)}s | Average throughput: ${(completed / seconds).toFixed(1)} req/s`);
-  if (paced) console.log(`Skipped at concurrency limit: ${skipped}`);
+  if (rate !== undefined) console.log(`Skipped at concurrency limit: ${skipped}`);
+  console.log(`Peak client requests in flight: ${peakInFlight}`);
   console.log(`Latency, all attempts: p50=${percentile(0.50)}ms p95=${percentile(0.95)}ms p99=${percentile(0.99)}ms`);
   console.log(`HTTP statuses: ${JSON.stringify(statuses)} | Network errors: ${JSON.stringify(errors)}`);
   process.exitCode = stopping ? 130 : completed > 0 && completed === succeeded ? 0 : 1;

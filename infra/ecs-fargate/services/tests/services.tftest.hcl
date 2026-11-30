@@ -135,6 +135,36 @@ run "steady_state" {
     )
     error_message = "Expose both services on the allowlisted ALB across two zones."
   }
+
+  assert {
+    condition = alltrue([
+      for name in ["nodejs", "go"] : contains(
+        [for setting in one(jsondecode(aws_ecs_task_definition.app[name].container_definitions)).environment : "${setting.name}=${setting.value}"],
+        "INFLIGHT_METRICS_ENABLED=1",
+      )
+    ])
+    error_message = "Enable in-flight request telemetry in both Fargate containers."
+  }
+
+  assert {
+    condition = alltrue([
+      for name in ["nodejs", "go"] : (
+        toset(flatten([
+          for widget in jsondecode(aws_cloudwatch_dashboard.app.dashboard_body).widgets :
+          widget.properties.title == "${name} target response time" ? [for metric in widget.properties.metrics : metric[6].stat] : []
+        ])) == toset(["p50", "p90", "p95", "p99"]) &&
+        length([
+          for widget in jsondecode(aws_cloudwatch_dashboard.app.dashboard_body).widgets : widget
+          if widget.type == "log" && widget.properties.title == "${name} CPU utilization by task" && strcontains(widget.properties.query, "bin(1m), TaskId")
+        ]) == 1 &&
+        length([
+          for widget in jsondecode(aws_cloudwatch_dashboard.app.dashboard_body).widgets : widget
+          if widget.type == "log" && widget.properties.title == "${name} peak HTTP requests in progress by task" && strcontains(widget.properties.query, "bin(10s), @logStream")
+        ]) == 1
+      )
+    ])
+    error_message = "Show latency percentiles, task CPU, and concurrent requests for both apps."
+  }
 }
 
 run "node_rollout" {

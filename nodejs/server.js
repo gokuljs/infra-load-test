@@ -9,7 +9,13 @@ function errorMetadata(error) {
   return { type: error?.name, code: error?.code };
 }
 
-function buildServer({ logLevel = process.env.LOG_LEVEL || 'info', logStream } = {}) {
+function buildServer({
+  logLevel = process.env.LOG_LEVEL || 'info',
+  logStream,
+  metricsEnabled = process.env.INFLIGHT_METRICS_ENABLED === '1',
+  metricsStream = process.stdout,
+  metricsIntervalMs = 5000,
+} = {}) {
   if (!LOG_LEVELS.has(logLevel)) {
     throw new Error(`LOG_LEVEL must be one of: ${[...LOG_LEVELS].join(', ')}`);
   }
@@ -32,6 +38,43 @@ function buildServer({ logLevel = process.env.LOG_LEVEL || 'info', logStream } =
   app.addHook('onRequest', async (request, reply) => {
     reply.header('x-request-id', request.id);
   });
+
+  if (metricsEnabled) {
+    let current = 0;
+    let peak = 0;
+    let metricsTimer;
+
+    const emitMetrics = () => {
+      metricsStream.write(`${JSON.stringify({ kind: 'inflight', current, peak })}\n`);
+      peak = current;
+    };
+
+    app.addHook('onRequest', async (request, reply) => {
+      if (request.raw.url?.split('?')[0] === '/healthz') return;
+
+      current++;
+      peak = Math.max(peak, current);
+
+      let finished = false;
+      const finish = () => {
+        if (finished) return;
+        finished = true;
+        current--;
+      };
+      reply.raw.once('finish', finish);
+      reply.raw.once('close', finish);
+    });
+
+    app.addHook('onReady', async () => {
+      metricsTimer = setInterval(emitMetrics, metricsIntervalMs);
+      metricsTimer.unref();
+    });
+
+    app.addHook('onClose', async () => {
+      clearInterval(metricsTimer);
+      emitMetrics();
+    });
+  }
 
   app.addHook('onError', async (request, _reply, error) => {
     request.logError = errorMetadata(error);

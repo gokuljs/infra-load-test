@@ -15,12 +15,55 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode/utf8"
 )
 
 const maxEchoBodyBytes = 64 * 1024
+
+type inflightMetrics struct {
+	mu      sync.Mutex
+	current int
+	peak    int
+}
+
+func (m *inflightMetrics) wrap(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		m.mu.Lock()
+		m.current++
+		if m.current > m.peak {
+			m.peak = m.current
+		}
+		m.mu.Unlock()
+
+		defer func() {
+			m.mu.Lock()
+			m.current--
+			m.mu.Unlock()
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (m *inflightMetrics) writeJSON(w io.Writer) error {
+	m.mu.Lock()
+	sample := struct {
+		Kind    string `json:"kind"`
+		Current int    `json:"current"`
+		Peak    int    `json:"peak"`
+	}{Kind: "inflight", Current: m.current, Peak: m.peak}
+	m.peak = m.current
+	m.mu.Unlock()
+
+	return json.NewEncoder(w).Encode(sample)
+}
 
 func newHandler() http.Handler {
 	mux := http.NewServeMux()
@@ -93,9 +136,38 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("listen: %w", err)
 	}
+	handler := newHandler()
+	if os.Getenv("INFLIGHT_METRICS_ENABLED") == "1" {
+		metrics := &inflightMetrics{}
+		handler = metrics.wrap(handler)
+		ticker := time.NewTicker(5 * time.Second)
+		stopReporting := make(chan struct{})
+		reportingDone := make(chan struct{})
+		go func() {
+			defer close(reportingDone)
+			for {
+				select {
+				case <-ticker.C:
+					if err := metrics.writeJSON(os.Stdout); err != nil {
+						log.Printf("write in-flight metrics: %v", err)
+					}
+				case <-stopReporting:
+					return
+				}
+			}
+		}()
+		defer func() {
+			ticker.Stop()
+			close(stopReporting)
+			<-reportingDone
+			if err := metrics.writeJSON(os.Stdout); err != nil {
+				log.Printf("write final in-flight metrics: %v", err)
+			}
+		}()
+	}
 
 	server := &http.Server{
-		Handler:           newHandler(),
+		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      15 * time.Second,

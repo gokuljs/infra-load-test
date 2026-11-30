@@ -45,6 +45,44 @@ terraform -chdir=infra/ecs-fargate/services apply services.tfplan
 
 Each root keeps its own local state. Keep both state files and the deployment inputs until teardown succeeds. The image digest map can be recovered from `terraform -chdir=infra/ecs-fargate/services output -json image_digests` after a successful apply.
 
+## Update an existing stack with the monitoring changes
+
+Run these commands from the repository root. The first apply adds the dashboard and request-metric setting while keeping the current images. It also warms Node.js to two tasks for its release. Terraform waits for each ECS deployment to settle. Check that Node.js has two healthy targets before publishing its new image.
+
+```sh
+stack=infra/ecs-fargate/services
+client_ip=$(curl -4fsS https://checkip.amazonaws.com)
+export TF_VAR_client_cidrs="[\"${client_ip}/32\"]"
+export TF_VAR_image_digests="$(terraform -chdir="$stack" output -json image_digests)"
+export TF_VAR_node_rollout=true
+terraform -chdir="$stack" apply
+
+node_target=$(terraform -chdir="$stack" output -json target_group_arns | jq -r .nodejs)
+node_region=$(cut -d: -f4 <<< "$node_target")
+aws elbv2 describe-target-health --region "$node_region" --target-group-arn "$node_target" \
+  --query 'TargetHealthDescriptions[].TargetHealth.State' --output text
+```
+
+After the target-health command shows `healthy` twice, publish and deploy Node.js, then Go. The digest map retains the previously deployed image for the other service at each step.
+
+```sh
+release_tag="metrics-$(date -u +%Y%m%dT%H%M%SZ)"
+node_image=$(bash scripts/publish-fargate-images.sh "$release_tag" nodejs)
+export TF_VAR_image_digests="$(jq -cn --argjson current "$TF_VAR_image_digests" \
+  --argjson update "$node_image" '$current + $update')"
+terraform -chdir="$stack" apply
+
+go_image=$(bash scripts/publish-fargate-images.sh "$release_tag" go)
+export TF_VAR_image_digests="$(jq -cn --argjson current "$TF_VAR_image_digests" \
+  --argjson update "$go_image" '$current + $update')"
+terraform -chdir="$stack" apply
+
+export TF_VAR_node_rollout=false
+terraform -chdir="$stack" apply
+```
+
+Check the dashboard and `/healthz` on both service URLs after the releases settle. The per-task request graphs stay empty until the updated application images are running and have received traffic.
+
 ## Observe and load-test
 
 Read the URLs and AWS resource identifiers from the services root. Run this block in each shell you use for the test.
@@ -108,6 +146,17 @@ done | tee loadtest/results/fargate-capacity.log
 ```
 
 Check that both services reach four healthy targets and stay at or below four tasks each. Inspect the load runner logs for actual request rate, response status, failures, and latency. The `dashboard_name` Terraform output identifies the CloudWatch dashboard. View scaling history for each service.
+
+The dashboard shows desired, running, pending, and healthy tasks; average and busiest-task CPU and memory; total and per-target requests; p50, p90, p95, and p99 response time; and HTTP and connection errors. The per-task CPU chart reads Container Insights performance logs. The per-task "HTTP requests in progress" chart reads the apps' five-second log samples. Those counts exclude `/healthz` and include only requests that reached an app. The dashboard's response time ends when the target starts sending headers; the load runner measures the full response. CloudWatch data and scaling decisions can lag the load test by a few minutes. The shared TCP connection chart includes idle connections and both services, so it is not an HTTP concurrency count.
+
+To measure how much load the entire service handles after scaling, run this from the allowlisted client after deploying the updated images and dashboard:
+
+```sh
+bash scripts/capacity-sweep.sh nodejs
+bash scripts/capacity-sweep.sh go
+```
+
+The script waits for four healthy targets, then tests 32, 64, 128, 256, and 512 concurrent client requests for three minutes each. It prints achieved requests per second, latency percentiles, HTTP statuses, and network errors. It stops at the first failed stage and reports the highest stage with zero failures. That result is a tested lower bound for this endpoint and client, not a fixed capacity limit. Client concurrency can exceed the number of requests in progress inside the apps because it includes network and load-balancer time. Run each service separately to avoid one service's load affecting the other.
 
 ```sh
 for service in "$node_service" "$go_service"; do
