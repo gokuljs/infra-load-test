@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if (( $# != 1 )) || [[ $1 != nodejs && $1 != go ]]; then
-  echo 'Usage: bash scripts/capacity-sweep.sh <nodejs|go>' >&2
+if (( $# > 1 )) || [[ ${1:-nodejs} != nodejs ]]; then
+  echo 'Usage: bash scripts/capacity-sweep.sh [nodejs]' >&2
   exit 2
 fi
 
-service=$1
+service=nodejs
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 stack="$repo_root/infra/ecs-fargate/services"
 service_urls=$(terraform -chdir="$stack" output -json service_urls)

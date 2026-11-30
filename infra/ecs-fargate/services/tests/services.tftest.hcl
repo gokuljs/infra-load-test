@@ -36,14 +36,6 @@ override_resource {
   }
 }
 
-override_resource {
-  target = aws_lb_target_group.app["go"]
-  values = {
-    arn        = "arn:aws:elasticloadbalancing:us-east-1:123456789012:targetgroup/go/5678"
-    arn_suffix = "targetgroup/go/5678"
-  }
-}
-
 override_data {
   target = data.aws_ecr_repository.app["nodejs"]
   values = {
@@ -52,20 +44,11 @@ override_data {
   }
 }
 
-override_data {
-  target = data.aws_ecr_repository.app["go"]
-  values = {
-    arn            = "arn:aws:ecr:us-east-1:123456789012:repository/1million-fargate-test-go"
-    repository_url = "123456789012.dkr.ecr.us-east-1.amazonaws.com/1million-fargate-test-go"
-  }
-}
-
 variables {
   aws_region     = "us-east-1"
   aws_account_id = "123456789012"
   image_digests = {
     nodejs = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-    go     = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
   }
 }
 
@@ -74,25 +57,24 @@ run "steady_state" {
 
   assert {
     condition = (
+      toset(keys(aws_ecs_service.app)) == toset(["nodejs"]) &&
       aws_ecs_service.app["nodejs"].desired_count == 1 &&
-      aws_ecs_service.app["go"].desired_count == 2 &&
-      aws_appautoscaling_target.app["nodejs"].min_capacity == 1 &&
-      aws_appautoscaling_target.app["go"].min_capacity == 2
+      aws_appautoscaling_target.app["nodejs"].min_capacity == 1
     )
-    error_message = "Keep one running Node.js task and two running Go tasks at baseline."
+    error_message = "Keep only one Node.js task at baseline."
   }
 
   assert {
     condition = alltrue([
       for name, service in aws_ecs_service.app : (
         service.launch_type == "FARGATE" &&
-        service.deployment_minimum_healthy_percent == (name == "nodejs" ? 0 : 50) &&
+        service.deployment_minimum_healthy_percent == 0 &&
         service.deployment_maximum_percent == 100 &&
         service.availability_zone_rebalancing == "DISABLED" &&
         aws_appautoscaling_target.app[name].max_capacity == 4
       )
     ])
-    error_message = "Both Fargate services need the four-task scaling cap and deployments without surge."
+    error_message = "The Node.js service needs the four-task scaling cap and deployments without surge."
   }
 
   assert {
@@ -106,7 +88,7 @@ run "steady_state" {
         one(one(policy.target_tracking_scaling_policy_configuration).predefined_metric_specification).resource_label == "app/mock/1234/${aws_lb_target_group.app[name].arn_suffix}"
       )
     ])
-    error_message = "Each service must track its own target group's request rate."
+    error_message = "The Node.js service must track its target group's request rate."
   }
 
   assert {
@@ -119,32 +101,32 @@ run "steady_state" {
         one(aws_ecs_service.app[name].load_balancer).container_port == 3000
       )
     ])
-    error_message = "Each service must run its published digest in the configured Fargate task size."
+    error_message = "The Node.js service must run its published digest in the configured Fargate task size."
   }
 
   assert {
     condition = (
       toset([for subnet in aws_subnet.app : subnet.availability_zone]) == toset(["us-east-1a", "us-east-1b"]) &&
+      toset(keys(output.service_urls)) == toset(["nodejs"]) &&
       output.service_urls.nodejs == "http://mock.example.com" &&
-      output.service_urls.go == "http://mock.example.com:8080" &&
       aws_vpc_security_group_ingress_rule.task_from_alb.referenced_security_group_id == aws_security_group.alb.id
     )
-    error_message = "Expose both services through the ALB across two zones and restrict task ingress to the ALB."
+    error_message = "Expose Node.js through the ALB across two zones and restrict task ingress to the ALB."
   }
 
   assert {
     condition = alltrue([
-      for name in ["nodejs", "go"] : contains(
+      for name in ["nodejs"] : contains(
         [for setting in one(jsondecode(aws_ecs_task_definition.app[name].container_definitions)).environment : "${setting.name}=${setting.value}"],
         "INFLIGHT_METRICS_ENABLED=1",
       )
     ])
-    error_message = "Enable in-flight request telemetry in both Fargate containers."
+    error_message = "Enable in-flight request telemetry in the Node.js container."
   }
 
   assert {
     condition = alltrue([
-      for name in ["nodejs", "go"] : (
+      for name in ["nodejs"] : (
         toset(flatten([
           for widget in jsondecode(aws_cloudwatch_dashboard.app.dashboard_body).widgets :
           widget.properties.title == "${name} target response time" ? [for metric in widget.properties.metrics : metric[6].stat] : []
@@ -159,7 +141,7 @@ run "steady_state" {
         ]) == 1
       )
     ])
-    error_message = "Show latency percentiles, task CPU, and concurrent requests for both apps."
+    error_message = "Show Node.js latency percentiles, task CPU, and concurrent requests."
   }
 
   assert {
@@ -211,14 +193,11 @@ run "public_ingress" {
   assert {
     condition = (
       aws_lb.app.internal == false &&
-      toset(keys(aws_vpc_security_group_ingress_rule.client)) == toset(["nodejs", "go"]) &&
+      toset(keys(aws_vpc_security_group_ingress_rule.client)) == toset(["nodejs"]) &&
       aws_vpc_security_group_ingress_rule.client["nodejs"].cidr_ipv4 == "0.0.0.0/0" &&
       aws_vpc_security_group_ingress_rule.client["nodejs"].from_port == 80 &&
-      aws_vpc_security_group_ingress_rule.client["nodejs"].to_port == 80 &&
-      aws_vpc_security_group_ingress_rule.client["go"].cidr_ipv4 == "0.0.0.0/0" &&
-      aws_vpc_security_group_ingress_rule.client["go"].from_port == 8080 &&
-      aws_vpc_security_group_ingress_rule.client["go"].to_port == 8080
+      aws_vpc_security_group_ingress_rule.client["nodejs"].to_port == 80
     )
-    error_message = "Allow public HTTP ingress to Node.js on port 80 and Go on port 8080."
+    error_message = "Allow public HTTP ingress to Node.js on port 80."
   }
 }

@@ -47,7 +47,7 @@ resource "aws_cloudwatch_metric_alarm" "target_5xx" {
 
 resource "aws_cloudwatch_metric_alarm" "alb_5xx" {
   alarm_name          = "${local.name}-alb-5xx"
-  alarm_description   = "The shared load balancer returned an HTTP 5xx response."
+  alarm_description   = "The load balancer returned an HTTP 5xx response."
   namespace           = "AWS/ApplicationELB"
   metric_name         = "HTTPCode_ELB_5XX_Count"
   dimensions          = { LoadBalancer = aws_lb.app.arn_suffix }
@@ -67,7 +67,7 @@ resource "aws_cloudwatch_dashboard" "app" {
     start          = "-PT1H"
     periodOverride = "inherit"
     widgets = concat(flatten([
-      for row, name in ["nodejs", "go"] : [
+      for row, name in ["nodejs"] : [
         {
           type = "metric", x = 0, y = row * 24, width = 12, height = 6
           properties = {
@@ -173,9 +173,9 @@ resource "aws_cloudwatch_dashboard" "app" {
       ]
       ]), [
       {
-        type = "metric", x = 0, y = 48, width = 12, height = 6
+        type = "metric", x = 0, y = 24, width = 12, height = 6
         properties = {
-          title  = "Shared load balancer errors"
+          title  = "Load balancer errors"
           region = var.aws_region
           period = 60
           stat   = "Sum"
@@ -186,9 +186,9 @@ resource "aws_cloudwatch_dashboard" "app" {
         }
       },
       {
-        type = "metric", x = 12, y = 48, width = 12, height = 6
+        type = "metric", x = 12, y = 24, width = 12, height = 6
         properties = {
-          title  = "Shared TCP connections for Node.js and Go, including idle"
+          title  = "ALB TCP connections, including idle"
           region = var.aws_region
           period = 60
           yAxis  = { left = { min = 0 } }
@@ -198,9 +198,9 @@ resource "aws_cloudwatch_dashboard" "app" {
         }
       },
       {
-        type = "metric", x = 0, y = 54, width = 12, height = 6
+        type = "metric", x = 0, y = 30, width = 12, height = 6
         properties = {
-          title  = "Shared ALB capacity utilization (%)"
+          title  = "ALB capacity utilization (%)"
           region = var.aws_region
           period = 60
           yAxis  = { left = { min = 0, max = 100 } }
@@ -210,9 +210,9 @@ resource "aws_cloudwatch_dashboard" "app" {
         }
       },
       {
-        type = "metric", x = 12, y = 54, width = 12, height = 6
+        type = "metric", x = 12, y = 30, width = 12, height = 6
         properties = {
-          title  = "Shared ALB peak LCUs"
+          title  = "ALB peak LCUs"
           region = var.aws_region
           period = 60
           yAxis  = { left = { min = 0 } }
@@ -222,9 +222,9 @@ resource "aws_cloudwatch_dashboard" "app" {
         }
       },
       {
-        type = "metric", x = 0, y = 60, width = 12, height = 6
+        type = "metric", x = 0, y = 36, width = 12, height = 6
         properties = {
-          title  = "Shared ALB new and rejected connections per minute"
+          title  = "ALB new and rejected connections per minute"
           region = var.aws_region
           period = 60
           yAxis  = { left = { min = 0 }, right = { min = 0 } }
@@ -235,9 +235,9 @@ resource "aws_cloudwatch_dashboard" "app" {
         }
       },
       {
-        type = "metric", x = 12, y = 60, width = 12, height = 6
+        type = "metric", x = 12, y = 36, width = 12, height = 6
         properties = {
-          title  = "Shared ALB processed bytes per minute"
+          title  = "ALB processed bytes per minute"
           region = var.aws_region
           period = 60
           yAxis  = { left = { min = 0 } }

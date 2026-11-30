@@ -113,14 +113,12 @@ resource "aws_ecs_task_definition" "app" {
     linuxParameters        = { initProcessEnabled = true }
 
     portMappings = [{ containerPort = local.app_port, protocol = "tcp" }]
-    environment = concat(
-      [
-        { name = "HOST", value = "0.0.0.0" },
-        { name = "PORT", value = tostring(local.app_port) },
-        { name = "INFLIGHT_METRICS_ENABLED", value = "1" },
-      ],
-      each.key == "nodejs" ? [{ name = "LOG_LEVEL", value = "warn" }] : [],
-    )
+    environment = [
+      { name = "HOST", value = "0.0.0.0" },
+      { name = "PORT", value = tostring(local.app_port) },
+      { name = "INFLIGHT_METRICS_ENABLED", value = "1" },
+      { name = "LOG_LEVEL", value = "warn" },
+    ]
 
     logConfiguration = {
       logDriver = "awslogs"

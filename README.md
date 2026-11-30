@@ -1,6 +1,6 @@
-# Node.js vs Go HTTP experiments
+# Node.js HTTP load testing
 
-This repository compares separate Node.js and Go HTTP servers using the same request workloads.
+This repository contains a Node.js HTTP server, a load generator, and AWS test infrastructure.
 
 ## Node.js server
 
@@ -14,20 +14,9 @@ npm start
 
 It listens on `127.0.0.1:3000` by default. Set `HOST` and `PORT` to change the bind address. Use `LOG_LEVEL=warn` to keep warnings and errors during a load test. Run the route tests with `npm test` from `nodejs/`.
 
-## Go server
-
-The Go server in [`go/`](go/) requires Go 1.26 or newer. It uses the same `HOST` and `PORT` settings and defaults. From the repository root:
-
-```sh
-cd go
-PORT=3001 go run .
-```
-
-Run its tests with `go test ./...` from `go/`.
-
 ## Endpoint contract
 
-Both servers use these fixed responses. Use `/healthz` for readiness and the `/api/` routes for benchmarks.
+The server uses these fixed responses. Use `/healthz` for readiness and the `/api/` routes for benchmarks.
 
 | Method | Path | Success response |
 | --- | --- | --- |
@@ -53,7 +42,7 @@ The package lockfile pins `light-my-request` to a Node.js 20-compatible release;
 
 ## ECS Fargate test deployment
 
-Deploy both services to a public HTTP load balancer. Node.js starts with one task and Go starts with two. Each service can scale to four. The runbook covers deployment, load testing, and teardown. [ECS Fargate runbook](infra/ecs-fargate/README.md)
+Deploy Node.js behind a public HTTP load balancer. It starts with one Fargate task and can scale to four. The runbook covers deployment, load testing, and teardown. [ECS Fargate runbook](infra/ecs-fargate/README.md)
 
 ## AWS lab deployment
 

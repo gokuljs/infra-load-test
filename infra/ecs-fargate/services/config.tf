@@ -34,10 +34,5 @@ locals {
       min_tasks              = var.node_rollout ? 2 : 1
       deployment_min_healthy = var.node_rollout ? 50 : 0
     }
-    go = {
-      listener_port          = 8080
-      min_tasks              = 2
-      deployment_min_healthy = 50
-    }
   }
 }

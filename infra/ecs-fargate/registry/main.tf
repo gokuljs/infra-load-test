@@ -23,7 +23,7 @@ provider "aws" {
 }
 
 resource "aws_ecr_repository" "app" {
-  for_each = toset(["nodejs", "go"])
+  for_each = toset(["nodejs"])
 
   name                 = "1million-fargate-test-${each.key}"
   image_tag_mutability = "IMMUTABLE"

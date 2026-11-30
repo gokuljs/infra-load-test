@@ -18,15 +18,15 @@ variable "aws_account_id" {
 }
 
 variable "image_digests" {
-  description = "ECR image digests keyed by nodejs and go."
+  description = "ECR image digest for the Node.js service."
   type        = map(string)
   nullable    = false
 
   validation {
-    condition = toset(keys(var.image_digests)) == toset(["nodejs", "go"]) && alltrue([
+    condition = toset(keys(var.image_digests)) == toset(["nodejs"]) && alltrue([
       for digest in values(var.image_digests) : can(regex("^sha256:[0-9a-f]{64}$", digest))
     ])
-    error_message = "Provide exactly the nodejs and go keys, each with a sha256 digest."
+    error_message = "Provide exactly the nodejs key with a sha256 digest."
   }
 }
 
