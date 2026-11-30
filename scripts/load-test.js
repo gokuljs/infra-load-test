@@ -3,24 +3,56 @@
 const http = require('node:http');
 const https = require('node:https');
 const { performance } = require('node:perf_hooks');
+const { setTimeout: sleep } = require('node:timers/promises');
+const { parseArgs } = require('node:util');
 
-// Usage: node scripts/load-test.js <url> [requests=1000000] [concurrency=50]
+const usage = [
+  'Usage: node scripts/load-test.js <url> [requests=1000000] [concurrency=50]',
+  '       node scripts/load-test.js <url> --duration <seconds> --rate <requests/sec> [--concurrency 50]',
+  'Paced mode uses whole seconds and a rate from 1 to 1000 requests/sec.',
+].join('\n');
+
 async function main() {
-  const [target, countArg = '1000000', concurrencyArg = '50'] = process.argv.slice(2);
-  if (!target || target === '--help') {
-    console.log('Usage: node scripts/load-test.js <url> [requests=1000000] [concurrency=50]');
+  const [target, ...args] = process.argv.slice(2);
+  if (!target || target === '--help' || (args.length === 1 && args[0] === '--help')) {
+    console.log(usage);
     process.exitCode = target ? 0 : 1;
     return;
   }
 
   const url = new URL(target);
-  const total = Number(countArg);
-  const concurrency = Math.min(Number(concurrencyArg), total);
-  if (!['http:', 'https:'].includes(url.protocol) ||
-      !Number.isSafeInteger(total) || total < 1 ||
-      !Number.isSafeInteger(Number(concurrencyArg)) || Number(concurrencyArg) < 1) {
-    throw new Error('Use an HTTP(S) URL and positive integers for requests and concurrency.');
+  if (!['http:', 'https:'].includes(url.protocol)) {
+    throw new Error('Use an HTTP(S) URL.');
   }
+
+  const paced = args.some((arg) => arg.startsWith('--'));
+  const [countArg = '1000000', concurrencyArg = '50'] = args;
+  let total = Number(countArg);
+  let concurrency = Number(concurrencyArg);
+  let duration;
+  let rate;
+  if (paced) {
+    const { values } = parseArgs({
+      args,
+      options: {
+        duration: { type: 'string' },
+        rate: { type: 'string' },
+        concurrency: { type: 'string', default: '50' },
+      },
+    });
+    duration = Number(values.duration);
+    rate = Number(values.rate);
+    total = rate * duration;
+    concurrency = Number(values.concurrency);
+    if (!Number.isSafeInteger(duration) || duration < 1 ||
+        !Number.isSafeInteger(rate) || rate < 1 || rate > 1000) {
+      throw new Error('Provide --duration in whole seconds and --rate from 1 to 1000 requests/sec.');
+    }
+  }
+  if (!Number.isSafeInteger(total) || total < 1 || !Number.isSafeInteger(concurrency) || concurrency < 1) {
+    throw new Error('Use positive integers for requests and concurrency.');
+  }
+  concurrency = Math.min(concurrency, total);
 
   const client = url.protocol === 'https:' ? https : http;
   const agent = new client.Agent({ keepAlive: true, maxSockets: concurrency });
@@ -30,6 +62,7 @@ async function main() {
   let started = 0;
   let completed = 0;
   let succeeded = 0;
+  let skipped = 0;
   let stopping = false;
   const begin = performance.now();
 
@@ -48,20 +81,48 @@ async function main() {
     });
   }
 
-  async function worker() {
-    while (!stopping && started < total) {
-      started++;
-      const before = performance.now();
-      try {
-        const status = await get();
-        statuses[status] = (statuses[status] || 0) + 1;
-        if (status >= 200 && status < 300) succeeded++;
-      } catch (error) {
-        const code = error.code || 'UNKNOWN';
-        errors[code] = (errors[code] || 0) + 1;
-      }
-      latencies[completed++] = performance.now() - before;
+  async function attempt() {
+    started++;
+    const before = performance.now();
+    try {
+      const status = await get();
+      statuses[status] = (statuses[status] || 0) + 1;
+      if (status >= 200 && status < 300) succeeded++;
+    } catch (error) {
+      const code = error.code || 'UNKNOWN';
+      errors[code] = (errors[code] || 0) + 1;
     }
+    latencies[completed++] = performance.now() - before;
+  }
+
+  async function worker() {
+    while (!stopping && started < total) await attempt();
+  }
+
+  async function runPaced() {
+    const spacing = 1000 / rate;
+    const deadline = begin + duration * 1000;
+    const pending = new Set();
+    let nextRequest = begin;
+
+    while (!stopping && started < total) {
+      const now = performance.now();
+      if (now >= deadline) break;
+      if (now < nextRequest) {
+        await sleep(Math.ceil(Math.min(nextRequest, deadline) - now));
+        continue;
+      }
+
+      // A delayed timer or a busy client never queues a burst for later.
+      nextRequest = now + spacing;
+      if (pending.size >= concurrency) {
+        skipped++;
+        continue;
+      }
+      const request = attempt().finally(() => pending.delete(request));
+      pending.add(request);
+    }
+    await Promise.all(pending);
   }
 
   const stop = () => {
@@ -70,20 +131,25 @@ async function main() {
   };
   process.once('SIGINT', stop);
   console.log(`Start: ${new Date().toISOString()}`);
-  console.log(`GET ${url.href} | ${total} requests | concurrency ${concurrency} | timeout 10s`);
+  const workload = paced ? `up to ${rate} req/s for ${duration}s` : `${total} requests`;
+  console.log(`GET ${url.href} | ${workload} | concurrency ${concurrency} | timeout 10s`);
   let lastCompleted = 0;
   let lastTime = begin;
   const progress = setInterval(() => {
     const now = performance.now();
     const rps = (completed - lastCompleted) / ((now - lastTime) / 1000);
-    console.log(`${completed}/${total} completed | ${rps.toFixed(1)} req/s | ${completed - succeeded} failed`);
+    const count = paced ? completed : `${completed}/${total}`;
+    console.log(`${count} completed | ${rps.toFixed(1)} req/s | ${completed - succeeded} failed`);
     lastCompleted = completed;
     lastTime = now;
   }, 5000);
 
   try {
-    // Only this many workers exist; we do not create one million simultaneous requests.
-    await Promise.all(Array.from({ length: concurrency }, worker));
+    if (paced) {
+      await runPaced();
+    } else {
+      await Promise.all(Array.from({ length: concurrency }, worker));
+    }
   } finally {
     clearInterval(progress);
     agent.destroy();
@@ -96,9 +162,10 @@ async function main() {
   console.log(`End: ${new Date().toISOString()}`);
   console.log(`Completed: ${completed} | Success (2xx): ${succeeded} | Failed: ${completed - succeeded}`);
   console.log(`Duration: ${seconds.toFixed(2)}s | Average throughput: ${(completed / seconds).toFixed(1)} req/s`);
+  if (paced) console.log(`Skipped at concurrency limit: ${skipped}`);
   console.log(`Latency, all attempts: p50=${percentile(0.50)}ms p95=${percentile(0.95)}ms p99=${percentile(0.99)}ms`);
   console.log(`HTTP statuses: ${JSON.stringify(statuses)} | Network errors: ${JSON.stringify(errors)}`);
-  process.exitCode = stopping ? 130 : completed === succeeded ? 0 : 1;
+  process.exitCode = stopping ? 130 : completed > 0 && completed === succeeded ? 0 : 1;
 }
 
 main().catch((error) => {
