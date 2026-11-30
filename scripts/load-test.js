@@ -158,7 +158,10 @@ async function main() {
   const failureDestinations = new Map();
   const windowSuccessDestinations = new Map();
   const windowFailureDestinations = new Map();
+  const tcpAttemptFailuresByIP = new Map();
+  const windowTCPAttemptFailuresByIP = new Map();
   const failureSamples = [];
+  const tcpAttemptFailureSamples = [];
   const phaseCounts = {
     ramp: { completed: 0, succeeded: 0 },
     hold: { completed: 0, succeeded: 0 },
@@ -180,6 +183,17 @@ async function main() {
   const eventLoopDelay = monitorEventLoopDelay({ resolution: 20 });
   eventLoopDelay.enable();
 
+  function recordTCPAttemptFailure(address, code) {
+    const ip = attemptedIP(address) || 'unresolved';
+    const failure = code || 'UNKNOWN';
+    const key = `${ip}|${failure}`;
+    countByKey(tcpAttemptFailuresByIP, key);
+    countByKey(windowTCPAttemptFailuresByIP, key);
+    if (tcpAttemptFailureSamples.length < MAX_FAILURE_SAMPLES) {
+      tcpAttemptFailureSamples.push({ time: new Date().toISOString(), ip, failure });
+    }
+  }
+
   function get() {
     return new Promise((resolve, reject) => {
       let stage = 'queued';
@@ -190,6 +204,7 @@ async function main() {
       let connectedIP;
       const resolvedIPs = new Set();
       const attemptedIPs = new Set();
+      let observedTCPAttemptFailures = 0;
       const addIP = (set, value) => {
         const ip = attemptedIP(value);
         if (ip && set.size < MAX_ADDRESSES_PER_REQUEST) set.add(ip);
@@ -215,12 +230,32 @@ async function main() {
         callback(value);
       };
       const fail = (error) => {
+        if (settled) return;
         const recorded = scriptTimedOut && error.code !== 'ETIMEDOUT'
           ? Object.assign(new Error('Request timed out'), { code: 'ETIMEDOUT' })
           : error;
         recorded.stage = stage;
         if (recorded.code === 'ETIMEDOUT') recorded.timeoutSource = scriptTimedOut ? 'script' : 'os';
         recorded.destination = destination(error);
+        if (stage === 'connect' && observedTCPAttemptFailures === 0) {
+          const causes = Array.isArray(error.errors) ? error.errors : [error];
+          let attributed = false;
+          for (const cause of causes) {
+            const ip = attemptedIP(cause.address);
+            if (!ip) continue;
+            recordTCPAttemptFailure(ip, cause.code || recorded.code);
+            attributed = true;
+          }
+          if (!attributed) {
+            const automaticAttempts = assignedSocket?.autoSelectFamilyAttemptedAddresses || [];
+            const attempted = [...new Set([...attemptedIPs, ...automaticAttempts.map(attemptedIP).filter(Boolean)])];
+            const ip = attempted.length === 1 ? attempted[0]
+              : attempted.length === 0 && resolvedIPs.size === 1 ? [...resolvedIPs][0]
+                : attempted.length === 0 ? attemptedIP(url.hostname)
+                  : null;
+            recordTCPAttemptFailure(ip, recorded.code);
+          }
+        }
         finish(reject, recorded);
       };
       const req = client.get(url, { agent }, (res) => {
@@ -246,6 +281,16 @@ async function main() {
           stage = error ? 'dns' : 'connect';
         });
         socket.on('connectionAttempt', (address) => addIP(attemptedIPs, address));
+        socket.on('connectionAttemptFailed', (address, _port, _family, error) => {
+          if (settled) return;
+          observedTCPAttemptFailures++;
+          recordTCPAttemptFailure(address, error?.code);
+        });
+        socket.on('connectionAttemptTimeout', (address) => {
+          if (settled) return;
+          observedTCPAttemptFailures++;
+          recordTCPAttemptFailure(address, 'ATTEMPT_TIMEOUT');
+        });
         socket.once('connect', () => {
           socketConnects++;
           connectedIP = socket.remoteAddress;
@@ -386,7 +431,7 @@ async function main() {
     const lagP99 = eventLoopDelay.percentile(99) / 1e6;
     highestEventLoopLagP99 = Math.max(highestEventLoopLagP99, lagP99);
     const rampProgress = rampUp > 0 ? ` | workers ${workersStarted}/${concurrency}` : '';
-    console.log(`${new Date().toISOString()} | ${count} completed | ${rps.toFixed(1)} req/s | ${completed - succeeded} failed | ${inFlight} in flight${rampProgress} | last 5s: ${recentSuccesses} success (${successfulRps.toFixed(1)} successful req/s), ${recentFailures} failed, failures ${JSON.stringify(countsObject(windowErrorDetails))}, destination IPs 2xx ${JSON.stringify(countsObject(windowSuccessDestinations))} failed ${JSON.stringify(countsObject(windowFailureDestinations))}, TCP connects ${socketConnects - lastSocketConnects}, reused sockets ${reusedSockets - lastReusedSockets}, client event-loop lag p99 ${lagP99.toFixed(1)}ms`);
+    console.log(`${new Date().toISOString()} | ${count} completed | ${rps.toFixed(1)} req/s | ${completed - succeeded} failed | ${inFlight} in flight${rampProgress} | last 5s: ${recentSuccesses} success (${successfulRps.toFixed(1)} successful req/s), ${recentFailures} failed, failures ${JSON.stringify(countsObject(windowErrorDetails))}, destination IPs 2xx ${JSON.stringify(countsObject(windowSuccessDestinations))} failed ${JSON.stringify(countsObject(windowFailureDestinations))}, TCP attempt failures by IP ${JSON.stringify(countsObject(windowTCPAttemptFailuresByIP))}, TCP connects ${socketConnects - lastSocketConnects}, reused sockets ${reusedSockets - lastReusedSockets}, client event-loop lag p99 ${lagP99.toFixed(1)}ms`);
     lastCompleted = completed;
     lastSucceeded = succeeded;
     lastSocketConnects = socketConnects;
@@ -395,6 +440,7 @@ async function main() {
     windowErrorDetails.clear();
     windowSuccessDestinations.clear();
     windowFailureDestinations.clear();
+    windowTCPAttemptFailuresByIP.clear();
     eventLoopDelay.reset();
   }, 5000);
 
@@ -433,6 +479,9 @@ async function main() {
   console.log(`Destination IPs, failed attempts: ${JSON.stringify(countsObject(failureDestinations))}`);
   console.log(`First TCP connection failures: ${JSON.stringify(failureSamples)}`);
   console.log('A comma-separated destination means one request attempted multiple IPs; unresolved means no IP could be identified.');
+  console.log(`TCP attempt failures by IP: ${JSON.stringify(countsObject(tcpAttemptFailuresByIP))}`);
+  console.log(`First TCP attempt failures by IP: ${JSON.stringify(tcpAttemptFailureSamples)}`);
+  console.log('TCP attempt counts include each IP tried, so they can exceed failed request counts; ATTEMPT_TIMEOUT is a Node connection-attempt timeout.');
   console.log(`TCP connections established: ${socketConnects} | Reused sockets assigned: ${reusedSockets} | Highest 5s client event-loop lag p99: ${highestEventLoopLagP99.toFixed(1)}ms`);
   const rampScheduleValid = rampUp === 0 || (rampReachedAt !== undefined && rampReachedAt <= rampEnd + 1000);
   if (rampUp > 0) {

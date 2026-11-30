@@ -102,6 +102,8 @@ test('connection refusal is reported as a TCP connect failure', async () => {
   assert.match(result.stdout, /Failure details: \{"ECONNREFUSED@connect":/);
   assert.match(result.stdout, /Destination IPs, failed attempts: \{"127\.0\.0\.1":\d+\}/);
   assert.match(result.stdout, /First TCP connection failures: \[\{"time":"[^"]+","failure":"ECONNREFUSED@connect","destination":"127\.0\.0\.1"\}/);
+  assert.match(result.stdout, /TCP attempt failures by IP: \{"127\.0\.0\.1\|ECONNREFUSED":\d+\}/);
+  assert.match(result.stdout, /First TCP attempt failures by IP: \[\{"time":"[^"]+","ip":"127\.0\.0\.1","failure":"ECONNREFUSED"\}/);
 });
 
 test('hostname connection failures retain the attempted IP', async () => {
@@ -115,6 +117,9 @@ test('hostname connection failures retain the attempted IP', async () => {
   const destinations = JSON.parse(line.slice('Destination IPs, failed attempts: '.length));
   assert.ok(Object.keys(destinations).some((key) => key.includes('127.0.0.1') || key.includes('::1')));
   assert.ok(!('unresolved' in destinations));
+  const perIPLine = result.stdout.split('\n').find((entry) => entry.startsWith('TCP attempt failures by IP: '));
+  const perIPFailures = JSON.parse(perIPLine.slice('TCP attempt failures by IP: '.length));
+  assert.ok(Object.keys(perIPFailures).some((key) => key.startsWith('127.0.0.1|') || key.startsWith('::1|')));
 });
 
 test('client deadline is distinguished from operating-system timeouts', async () => {
