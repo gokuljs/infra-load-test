@@ -1,12 +1,14 @@
 variable "aws_region" {
   description = "AWS region for the Fargate test registry."
   type        = string
+  default     = "us-east-1"
   nullable    = false
 }
 
 variable "aws_account_id" {
   description = "AWS account authorized to host the Fargate test registry."
   type        = string
+  default     = "837284256699"
   nullable    = false
 
   validation {

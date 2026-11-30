@@ -4,12 +4,12 @@ set -euo pipefail
 export AWS_PAGER=""
 
 : "${APP_ECR_REPOSITORY_URL:?Set APP_ECR_REPOSITORY_URL}"
-: "${APP_AWS_REGION:?Set APP_AWS_REGION}"
-: "${APP_AWS_ACCOUNT_ID:?Set APP_AWS_ACCOUNT_ID}"
 : "${APP_IMAGE_TAG:?Set APP_IMAGE_TAG}"
 
 case $#:${1:-} in
   0:)
+    : "${APP_AWS_REGION:?Set APP_AWS_REGION}"
+    : "${APP_AWS_ACCOUNT_ID:?Set APP_AWS_ACCOUNT_ID}"
     : "${APP_IMAGE_DIGEST_PARAMETER:?Set APP_IMAGE_DIGEST_PARAMETER}"
     ;;
   1:--digest-only)
@@ -31,6 +31,9 @@ registry_account=${BASH_REMATCH[1]}
 registry_region=${BASH_REMATCH[2]}
 repository_name=${BASH_REMATCH[4]}
 registry=${APP_ECR_REPOSITORY_URL%%/*}
+
+APP_AWS_REGION=${APP_AWS_REGION:-$registry_region}
+APP_AWS_ACCOUNT_ID=${APP_AWS_ACCOUNT_ID:-$registry_account}
 
 if [[ $registry_account != "$APP_AWS_ACCOUNT_ID" || $registry_region != "$APP_AWS_REGION" ]]; then
   echo "The ECR repository must match the configured AWS account and region." >&2

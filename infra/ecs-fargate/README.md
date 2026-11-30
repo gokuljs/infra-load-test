@@ -11,20 +11,18 @@ Each service tracks its own load balancer requests, targeting 600 requests per t
 
 ## First deployment
 
-Run the commands from the repository root in Bash or Zsh with Terraform 1.10+, AWS CLI v2, Docker with Buildx, Node.js, and jq. Set the AWS profile, account, region, and your load generator's public IPv4 CIDR. Use a `/32` for a single address.
+Run the commands from the repository root in Bash or Zsh with Terraform 1.10+, AWS CLI v2, Docker with Buildx, Node.js, and jq. Terraform defaults to the Bootstrap lab account in `us-east-1`. Select your AWS profile if needed and set your load generator's public IPv4 CIDR. Use a `/32` for a single address.
 
 ```sh
-export AWS_PROFILE=your-test-profile
+# export AWS_PROFILE=your-lab-profile
 export AWS_PAGER=''
-export TF_VAR_aws_account_id=123456789012
-export TF_VAR_aws_region=us-east-1
 export TF_VAR_client_cidrs='["203.0.113.10/32"]'
 export TF_VAR_node_rollout=false
 
-aws sts get-caller-identity --region "$TF_VAR_aws_region" --query Account --output text
+aws sts get-caller-identity --region "${TF_VAR_aws_region:-us-east-1}" --query Account --output text
 ```
 
-Check the account returned by STS against the intended account. The Terraform providers and publisher also enforce this match.
+Check the account returned by STS against the intended account. Both Terraform providers check the account, and the publisher checks your credentials against the account in the ECR repository URL. To use a different deployment target, export `TF_VAR_aws_account_id` and `TF_VAR_aws_region` before applying either Terraform configuration.
 Terraform waits for ECS deployments to settle. The deployment role needs `ecs:ListServiceDeployments` and `ecs:DescribeServiceDeployments` for that check.
 
 ```sh
@@ -63,7 +61,7 @@ go_service=$(jq -r .go <<< "$services")
 targets=$(terraform -chdir="$stack" output -json target_group_arns)
 node_target=$(jq -r .nodejs <<< "$targets")
 go_target=$(jq -r .go <<< "$targets")
-region=$TF_VAR_aws_region
+region=$(jq -er '.nodejs | split(":")[3]' <<< "$targets")
 
 healthy_targets() {
   aws elbv2 describe-target-health --region "$region" --target-group-arn "$1" \
