@@ -47,7 +47,7 @@ Each root keeps its own local state. Keep both state files and the deployment in
 
 ## Update an existing stack with the monitoring changes
 
-Run these commands from the repository root. The first apply adds the dashboard and request-metric setting while keeping the current images. It also warms Node.js to two tasks for its release. Terraform waits for each ECS deployment to settle. Check that Node.js has two healthy targets before publishing its new image.
+Run these commands from the repository root. Warm Node.js to two healthy tasks before the first apply. At its one-task baseline, the rollout settings cannot start a replacement task until a second task is running. The first apply then adds the dashboard and request-metric setting while keeping the current images. Terraform waits for each ECS deployment to settle.
 
 ```sh
 stack=infra/ecs-fargate/services
@@ -55,10 +55,25 @@ client_ip=$(curl -4fsS https://checkip.amazonaws.com)
 export TF_VAR_client_cidrs="[\"${client_ip}/32\"]"
 export TF_VAR_image_digests="$(terraform -chdir="$stack" output -json image_digests)"
 export TF_VAR_node_rollout=true
-terraform -chdir="$stack" apply
-
+cluster=$(terraform -chdir="$stack" output -raw cluster_name)
+node_service=$(terraform -chdir="$stack" output -json service_names | jq -r .nodejs)
 node_target=$(terraform -chdir="$stack" output -json target_group_arns | jq -r .nodejs)
 node_region=$(cut -d: -f4 <<< "$node_target")
+aws ecs update-service --region "$node_region" --cluster "$cluster" \
+  --service "$node_service" --desired-count 2 >/dev/null
+```
+
+Run this command until it shows `healthy` twice:
+
+```sh
+aws elbv2 describe-target-health --region "$node_region" --target-group-arn "$node_target" \
+  --query 'TargetHealthDescriptions[].TargetHealth.State' --output text
+```
+
+Then apply Terraform and check the two targets again before publishing the new image.
+
+```sh
+terraform -chdir="$stack" apply
 aws elbv2 describe-target-health --region "$node_region" --target-group-arn "$node_target" \
   --query 'TargetHealthDescriptions[].TargetHealth.State' --output text
 ```
@@ -179,17 +194,23 @@ wait "$go_recovery_pid"
 
 ## Roll out and roll back
 
-Save the current image digest map before publishing a new release. Deploy one release at a time. For a Node.js release, first apply `TF_VAR_node_rollout=true` with the current images. This raises its minimum to two and keeps at least one healthy task during the rolling update. Wait for two healthy Node.js targets before applying the new digest. Go already has two baseline tasks.
+Save the current image digest map before publishing a new release. Deploy one release at a time. For a Node.js release, first warm it to two healthy tasks, then apply `TF_VAR_node_rollout=true` with the current images. This raises its minimum to two and keeps at least one healthy task during the rolling update. Go already has two baseline tasks.
 
 ```sh
 previous_images=$(terraform -chdir="$stack" output -json image_digests)
 export TF_VAR_image_digests="$previous_images"
 export TF_VAR_node_rollout=true
-terraform -chdir="$stack" apply
+aws ecs update-service --region "$region" --cluster "$cluster" \
+  --service "$node_service" --desired-count 2 >/dev/null
 show_capacity
 ```
 
-After the second Node.js task is healthy, publish the new image and apply the updated digest map.
+After the second Node.js target is healthy, apply the rollout setting with the current images. Then publish the new image and apply the updated digest map.
+
+```sh
+terraform -chdir="$stack" apply
+show_capacity
+```
 
 ```sh
 release_tag="test-$(git rev-parse --short HEAD)-$(date -u +%Y%m%dT%H%M%SZ)"
