@@ -17,6 +17,7 @@ target_url=${LOAD_URL:-http://1million-fargate-test-1279809029.us-east-1.elb.ama
 duration=${LOAD_DURATION:-100}
 concurrency=${LOAD_CONCURRENCY:-4000}
 ramp_up=${LOAD_RAMP_UP:-0}
+alb_trace=${LOAD_ALB_TRACE:-0}
 worker_count=1
 if [[ $mode == parallel ]]; then worker_count=4; fi
 
@@ -36,6 +37,10 @@ for value in "$duration" "$concurrency"; do
 done
 if [[ ! $ramp_up =~ ^(0|[1-9][0-9]*)$ ]] || (( ramp_up >= duration )); then
   echo 'LOAD_RAMP_UP must be a nonnegative integer less than LOAD_DURATION.' >&2
+  exit 2
+fi
+if [[ $alb_trace != 0 && $alb_trace != 1 ]]; then
+  echo 'LOAD_ALB_TRACE must be 0 or 1.' >&2
   exit 2
 fi
 if (( concurrency < worker_count )); then
@@ -94,6 +99,7 @@ worker_exit=0
 if [[ $mode == single ]]; then
   load_args=("$target_url" --duration "$duration" --concurrency "$concurrency")
   if (( ramp_up > 0 )); then load_args+=(--ramp-up "$ramp_up"); fi
+  if (( alb_trace == 1 )); then load_args+=(--alb-trace); fi
   set +e
   "$node_bin" "$load_script" "${load_args[@]}" 2>&1 | tee "$run_dir/worker-1.log"
   worker_exit=${PIPESTATUS[0]}
@@ -104,6 +110,7 @@ else
     worker_concurrency=$((concurrency / worker_count + (worker <= concurrency % worker_count ? 1 : 0)))
     load_args=("$target_url" --duration "$duration" --concurrency "$worker_concurrency")
     if (( ramp_up > 0 )); then load_args+=(--ramp-up "$ramp_up"); fi
+    if (( alb_trace == 1 )); then load_args+=(--alb-trace); fi
     "$node_bin" "$load_script" "${load_args[@]}" \
       > "$run_dir/worker-$worker.log" 2>&1 &
     pids+=("$!")

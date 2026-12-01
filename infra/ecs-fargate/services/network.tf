@@ -105,7 +105,22 @@ resource "aws_lb" "app" {
   drop_invalid_header_fields = true
   enable_deletion_protection = false
 
-  depends_on = [aws_route.internet, aws_route_table_association.app]
+  access_logs {
+    bucket  = aws_s3_bucket.alb_logs.bucket
+    enabled = true
+  }
+
+  health_check_logs {
+    bucket  = aws_s3_bucket.alb_logs.bucket
+    enabled = true
+  }
+
+  depends_on = [
+    aws_route.internet,
+    aws_route_table_association.app,
+    aws_s3_bucket_policy.alb_logs,
+    aws_s3_bucket_server_side_encryption_configuration.alb_logs,
+  ]
 }
 
 resource "aws_lb_target_group" "app" {

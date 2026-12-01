@@ -26,6 +26,11 @@ output "dashboard_name" {
   value       = aws_cloudwatch_dashboard.app.dashboard_name
 }
 
+output "alb_log_bucket" {
+  description = "S3 bucket receiving ALB access and target health-check logs."
+  value       = aws_s3_bucket.alb_logs.bucket
+}
+
 output "image_digests" {
   description = "Verified ECR digests deployed by these task definitions."
   value       = { for name, image in data.aws_ecr_image.app : name => image.image_digest }

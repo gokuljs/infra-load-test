@@ -41,6 +41,13 @@ async function withServer(statusCode, callback) {
   }, callback);
 }
 
+function traceFailures(stdout) {
+  const prefix = 'First ALB-traced failures: ';
+  const line = stdout.split('\n').find((entry) => entry.startsWith(prefix));
+  assert.ok(line, 'missing ALB trace failure samples');
+  return JSON.parse(line.slice(prefix.length));
+}
+
 test('fixed concurrency runs for a duration and reports actual in-flight requests', async () => {
   await withServer(200, async (url) => {
     const result = await runLoadTest(url, ['--duration', '1', '--concurrency', '3']);
@@ -52,6 +59,7 @@ test('fixed concurrency runs for a duration and reports actual in-flight request
     assert.match(result.stdout, /Latency, successful responses: p50=.*p95=.*p99=/);
     assert.match(result.stdout, /Destination IPs, successful responses: \{"127\.0\.0\.1":\d+\}/);
     assert.match(result.stdout, /Destination IPs, failed attempts: \{\}/);
+    assert.doesNotMatch(result.stdout, /ALB-traced failures|client event-loop lag max:/);
   });
 });
 
@@ -61,6 +69,57 @@ test('fixed concurrency fails when the service returns a non-2xx status', async 
     assert.equal(result.code, 1);
     assert.match(result.stdout, /HTTP statuses: \{"503":/);
     assert.match(result.stdout, /Failure details: \{"HTTP_503@response":/);
+  });
+});
+
+test('ALB tracing sends a unique, correctly shaped Root on each request', async () => {
+  const roots = [];
+  await withCustomServer((request, response) => {
+    roots.push(request.headers['x-amzn-trace-id']);
+    response.end('ok');
+  }, async (url) => {
+    const result = await runLoadTest(url, ['--duration', '1', '--rate', '20', '--concurrency', '4', '--alb-trace']);
+    assert.equal(result.code, 0, result.stderr);
+    assert.ok(roots.length > 1);
+    assert.equal(new Set(roots).size, roots.length);
+    for (const root of roots) assert.match(root, /^Root=1-[0-9a-f]{8}-[0-9a-f]{24}$/);
+    assert.deepEqual(traceFailures(result.stdout), []);
+    assert.match(result.stdout, /Highest 5s client event-loop lag p99: [\d.]+ms \| Highest 5s client event-loop lag max: [\d.]+ms/);
+  });
+});
+
+test('503 flood cannot hide a later traced header timeout', async () => {
+  let requests = 0;
+  let hangingRoot;
+  await withCustomServer((request, response) => {
+    requests++;
+    if (requests <= 20) {
+      response.writeHead(503);
+      response.end();
+    } else {
+      hangingRoot = request.headers['x-amzn-trace-id'];
+      // Leave headers pending until the client's 10-second deadline.
+    }
+  }, async (url) => {
+    const result = await runLoadTest(url, ['--duration', '1', '--rate', '200', '--concurrency', '1', '--alb-trace']);
+    assert.equal(result.code, 1);
+    assert.equal(requests, 21);
+    const samples = traceFailures(result.stdout);
+    assert.equal(samples.filter((sample) => sample.failure === 'HTTP_503@response').length, 8);
+    assert.ok(samples.filter((sample) => sample.failure === 'HTTP_503@response').every((sample) => sample.stage === 'response'));
+    const timeouts = samples.filter((sample) => sample.failure === 'ETIMEDOUT@headers(script)');
+    assert.equal(timeouts.length, 1);
+    const [timeout] = timeouts;
+    assert.equal(timeout.root, hangingRoot);
+    assert.equal(timeout.stage, 'headers');
+    assert.equal(timeout.destination, '127.0.0.1');
+    assert.equal(timeout.reusedSocket, true);
+    assert.ok(timeout.elapsedMs.socketAssigned >= 0);
+    assert.ok(timeout.elapsedMs.requestFlushed >= 0);
+    assert.ok(timeout.elapsedMs.completed >= 10000);
+    assert.equal(timeout.elapsedMs.responseHeaders, undefined);
+    assert.match(result.stdout, /ALB-traced failure samples omitted: 12/);
+    assert.match(result.stdout, /client event-loop lag p99 [\d.]+ms, max [\d.]+ms/);
   });
 });
 

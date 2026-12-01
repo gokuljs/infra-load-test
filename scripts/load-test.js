@@ -2,6 +2,7 @@
 
 const http = require('node:http');
 const https = require('node:https');
+const { randomBytes } = require('node:crypto');
 const net = require('node:net');
 const { monitorEventLoopDelay, performance } = require('node:perf_hooks');
 const { setTimeout: sleep } = require('node:timers/promises');
@@ -11,6 +12,7 @@ const usage = [
   'Usage: node scripts/load-test.js <url> [requests=1000000] [concurrency=50]',
   '       node scripts/load-test.js <url> --duration <seconds> --rate <requests/sec> [--concurrency 50]',
   '       node scripts/load-test.js <url> --duration <seconds> --concurrency <requests in flight> [--ramp-up <seconds>]',
+  'Add --alb-trace to duration mode to put a unique X-Amzn-Trace-Id on each request and sample failures.',
   'Paced mode uses whole seconds and a rate from 1 to 1000 requests/sec.',
   'Ramp-up is part of duration and is available only in fixed-concurrency duration mode.',
 ].join('\n');
@@ -21,6 +23,8 @@ const MAX_LATENCY_MS = 20000;
 const MAX_COUNTER_KEYS = 32;
 const MAX_COUNTER_KEY_LENGTH = 512;
 const MAX_FAILURE_SAMPLES = 8;
+const MAX_TRACE_FAILURE_DETAILS = 16;
+const MAX_TRACE_SAMPLES_PER_DETAIL = 8;
 const MAX_ADDRESSES_PER_REQUEST = 8;
 
 class LatencyHistogram {
@@ -104,6 +108,7 @@ async function main() {
   let duration;
   let rate;
   let rampUp = 0;
+  let albTrace = false;
   if (optionMode) {
     const { values } = parseArgs({
       args,
@@ -112,11 +117,13 @@ async function main() {
         rate: { type: 'string' },
         concurrency: { type: 'string', default: '50' },
         'ramp-up': { type: 'string' },
+        'alb-trace': { type: 'boolean' },
       },
     });
     duration = Number(values.duration);
     concurrency = Number(values.concurrency);
     rampUp = Number(values['ramp-up'] ?? 0);
+    albTrace = Boolean(values['alb-trace']);
     if (!Number.isSafeInteger(duration) || duration < 1) {
       throw new Error('Provide --duration in whole seconds.');
     }
@@ -143,6 +150,8 @@ async function main() {
   if (rate !== undefined || !optionMode) concurrency = Math.min(concurrency, total);
 
   const client = url.protocol === 'https:' ? https : http;
+  // One random prefix per run avoids a crypto call on every request.
+  const tracePrefix = albTrace ? randomBytes(8).toString('hex') : null;
   const agent = new client.Agent({ keepAlive: true, maxSockets: concurrency });
   const allLatency = new LatencyHistogram();
   const successLatency = new LatencyHistogram();
@@ -162,6 +171,8 @@ async function main() {
   const windowTCPAttemptFailuresByIP = new Map();
   const failureSamples = [];
   const tcpAttemptFailureSamples = [];
+  const traceFailureSamples = new Map();
+  let traceFailureSamplesOmitted = 0;
   const phaseCounts = {
     ramp: { completed: 0, succeeded: 0 },
     hold: { completed: 0, succeeded: 0 },
@@ -194,7 +205,40 @@ async function main() {
     }
   }
 
-  function get() {
+  function traceRoot(sequence) {
+    if (sequence > 0xffffffff) throw new Error('ALB trace request sequence exhausted.');
+    const seconds = Math.floor(Date.now() / 1000).toString(16).padStart(8, '0');
+    return `Root=1-${seconds}-${tracePrefix}${sequence.toString(16).padStart(8, '0')}`;
+  }
+
+  function recordTraceFailure(trace, failure, destination, stage) {
+    if (!trace) return;
+    let samples = traceFailureSamples.get(failure);
+    if (!samples && traceFailureSamples.size < MAX_TRACE_FAILURE_DETAILS) {
+      samples = [];
+      traceFailureSamples.set(failure, samples);
+    }
+    if (!samples || samples.length >= MAX_TRACE_SAMPLES_PER_DETAIL) {
+      traceFailureSamplesOmitted++;
+      return;
+    }
+    const elapsedMs = {};
+    for (const [event, time] of Object.entries(trace.events)) {
+      elapsedMs[event] = Number((time - trace.startedAt).toFixed(1));
+    }
+    elapsedMs.completed = Number((performance.now() - trace.startedAt).toFixed(1));
+    samples.push({
+      time: new Date().toISOString(),
+      root: trace.root,
+      failure,
+      stage,
+      destination,
+      reusedSocket: trace.reusedSocket,
+      elapsedMs,
+    });
+  }
+
+  function get(root, startedAt) {
     return new Promise((resolve, reject) => {
       let stage = 'queued';
       let scriptTimedOut = false;
@@ -202,6 +246,7 @@ async function main() {
       let timeout;
       let assignedSocket;
       let connectedIP;
+      const trace = root ? { root, startedAt, reusedSocket: false, events: {} } : null;
       const resolvedIPs = new Set();
       const attemptedIPs = new Set();
       let observedTCPAttemptFailures = 0;
@@ -237,6 +282,7 @@ async function main() {
         recorded.stage = stage;
         if (recorded.code === 'ETIMEDOUT') recorded.timeoutSource = scriptTimedOut ? 'script' : 'os';
         recorded.destination = destination(error);
+        if (trace) recorded.trace = trace;
         if (stage === 'connect' && observedTCPAttemptFailures === 0) {
           const causes = Array.isArray(error.errors) ? error.errors : [error];
           let attributed = false;
@@ -258,10 +304,11 @@ async function main() {
         }
         finish(reject, recorded);
       };
-      const req = client.get(url, { agent }, (res) => {
+      const req = client.get(url, root ? { agent, headers: { 'X-Amzn-Trace-Id': root } } : { agent }, (res) => {
+        if (trace) trace.events.responseHeaders = performance.now();
         stage = 'body';
         res.resume(); // Consume the body so the connection can be reused.
-        res.once('end', () => finish(resolve, { status: res.statusCode, destination: destination() }));
+        res.once('end', () => finish(resolve, { status: res.statusCode, destination: destination(), trace }));
         res.once('error', fail);
         res.once('close', () => {
           if (!res.complete) fail(Object.assign(new Error('Response closed early'), { code: 'ECONNRESET' }));
@@ -269,6 +316,10 @@ async function main() {
       });
       req.once('socket', (socket) => {
         assignedSocket = socket;
+        if (trace) {
+          trace.events.socketAssigned = performance.now();
+          trace.reusedSocket = Boolean(req.reusedSocket);
+        }
         if (req.reusedSocket) reusedSockets++;
         if (req.reusedSocket || !socket.connecting) {
           connectedIP = socket.remoteAddress;
@@ -277,6 +328,7 @@ async function main() {
         }
         stage = attemptedIP(url.hostname) ? 'connect' : 'dns';
         socket.on('lookup', (error, address) => {
+          if (trace) trace.events.lookup = performance.now();
           if (!error) addIP(resolvedIPs, address);
           stage = error ? 'dns' : 'connect';
         });
@@ -292,12 +344,17 @@ async function main() {
           recordTCPAttemptFailure(address, 'ATTEMPT_TIMEOUT');
         });
         socket.once('connect', () => {
+          if (trace) trace.events.connected = performance.now();
           socketConnects++;
           connectedIP = socket.remoteAddress;
           stage = url.protocol === 'https:' ? 'tls' : 'headers';
         });
-        if (url.protocol === 'https:') socket.once('secureConnect', () => { stage = 'headers'; });
+        if (url.protocol === 'https:') socket.once('secureConnect', () => {
+          if (trace) trace.events.tlsConnected = performance.now();
+          stage = 'headers';
+        });
       });
+      if (trace) req.once('finish', () => { trace.events.requestFlushed = performance.now(); });
       timeout = setTimeout(() => {
         scriptTimedOut = true;
         req.destroy(Object.assign(new Error('Request timed out'), { code: 'ETIMEDOUT' }));
@@ -311,9 +368,10 @@ async function main() {
     inFlight++;
     peakInFlight = Math.max(peakInFlight, inFlight);
     const before = performance.now();
+    const root = albTrace ? traceRoot(started) : null;
     const phase = rampUp > 0 && before < rampEnd ? 'ramp' : 'hold';
     try {
-      const { status, destination } = await get();
+      const { status, destination, trace } = await get(root, before);
       countByKey(statuses, status);
       if (status >= 200 && status < 300) succeeded++;
       if (status >= 200 && status < 300) {
@@ -329,6 +387,7 @@ async function main() {
         const detail = `HTTP_${status}@response`;
         countByKey(errorDetails, detail);
         countByKey(windowErrorDetails, detail);
+        recordTraceFailure(trace, detail, destination, 'response');
       }
     } catch (error) {
       const code = error.code || 'UNKNOWN';
@@ -339,6 +398,7 @@ async function main() {
       const destination = error.destination || 'unresolved';
       countByKey(failureDestinations, destination);
       countByKey(windowFailureDestinations, destination);
+      recordTraceFailure(error.trace, detail, destination, error.stage || 'unknown');
       if (failureSamples.length < MAX_FAILURE_SAMPLES && error.stage === 'connect') {
         failureSamples.push({ time: new Date().toISOString(), failure: detail, destination });
       }
@@ -421,6 +481,7 @@ async function main() {
   let lastReusedSockets = 0;
   let lastTime = begin;
   let highestEventLoopLagP99 = 0;
+  let highestEventLoopLagMax = 0;
   const progress = setInterval(() => {
     const now = performance.now();
     const rps = (completed - lastCompleted) / ((now - lastTime) / 1000);
@@ -430,8 +491,10 @@ async function main() {
     const successfulRps = recentSuccesses / ((now - lastTime) / 1000);
     const lagP99 = eventLoopDelay.percentile(99) / 1e6;
     highestEventLoopLagP99 = Math.max(highestEventLoopLagP99, lagP99);
+    const lagMax = albTrace ? eventLoopDelay.max / 1e6 : 0;
+    if (albTrace) highestEventLoopLagMax = Math.max(highestEventLoopLagMax, lagMax);
     const rampProgress = rampUp > 0 ? ` | workers ${workersStarted}/${concurrency}` : '';
-    console.log(`${new Date().toISOString()} | ${count} completed | ${rps.toFixed(1)} req/s | ${completed - succeeded} failed | ${inFlight} in flight${rampProgress} | last 5s: ${recentSuccesses} success (${successfulRps.toFixed(1)} successful req/s), ${recentFailures} failed, failures ${JSON.stringify(countsObject(windowErrorDetails))}, destination IPs 2xx ${JSON.stringify(countsObject(windowSuccessDestinations))} failed ${JSON.stringify(countsObject(windowFailureDestinations))}, TCP attempt failures by IP ${JSON.stringify(countsObject(windowTCPAttemptFailuresByIP))}, TCP connects ${socketConnects - lastSocketConnects}, reused sockets ${reusedSockets - lastReusedSockets}, client event-loop lag p99 ${lagP99.toFixed(1)}ms`);
+    console.log(`${new Date().toISOString()} | ${count} completed | ${rps.toFixed(1)} req/s | ${completed - succeeded} failed | ${inFlight} in flight${rampProgress} | last 5s: ${recentSuccesses} success (${successfulRps.toFixed(1)} successful req/s), ${recentFailures} failed, failures ${JSON.stringify(countsObject(windowErrorDetails))}, destination IPs 2xx ${JSON.stringify(countsObject(windowSuccessDestinations))} failed ${JSON.stringify(countsObject(windowFailureDestinations))}, TCP attempt failures by IP ${JSON.stringify(countsObject(windowTCPAttemptFailuresByIP))}, TCP connects ${socketConnects - lastSocketConnects}, reused sockets ${reusedSockets - lastReusedSockets}, client event-loop lag p99 ${lagP99.toFixed(1)}ms${albTrace ? `, max ${lagMax.toFixed(1)}ms` : ''}`);
     lastCompleted = completed;
     lastSucceeded = succeeded;
     lastSocketConnects = socketConnects;
@@ -459,6 +522,7 @@ async function main() {
     }
   } finally {
     clearInterval(progress);
+    if (albTrace) highestEventLoopLagMax = Math.max(highestEventLoopLagMax, eventLoopDelay.max / 1e6);
     eventLoopDelay.disable();
     agent.destroy();
     process.removeListener('SIGINT', stop);
@@ -482,7 +546,12 @@ async function main() {
   console.log(`TCP attempt failures by IP: ${JSON.stringify(countsObject(tcpAttemptFailuresByIP))}`);
   console.log(`First TCP attempt failures by IP: ${JSON.stringify(tcpAttemptFailureSamples)}`);
   console.log('TCP attempt counts include each IP tried, so they can exceed failed request counts; ATTEMPT_TIMEOUT is a Node connection-attempt timeout.');
-  console.log(`TCP connections established: ${socketConnects} | Reused sockets assigned: ${reusedSockets} | Highest 5s client event-loop lag p99: ${highestEventLoopLagP99.toFixed(1)}ms`);
+  console.log(`TCP connections established: ${socketConnects} | Reused sockets assigned: ${reusedSockets} | Highest 5s client event-loop lag p99: ${highestEventLoopLagP99.toFixed(1)}ms${albTrace ? ` | Highest 5s client event-loop lag max: ${highestEventLoopLagMax.toFixed(1)}ms` : ''}`);
+  if (albTrace) {
+    console.log(`First ALB-traced failures: ${JSON.stringify([...traceFailureSamples.values()].flat())}`);
+    console.log(`ALB-traced failure samples omitted: ${traceFailureSamplesOmitted}`);
+    console.log('requestFlushed means Node handed the request to the OS; it does not prove the ALB received it.');
+  }
   const rampScheduleValid = rampUp === 0 || (rampReachedAt !== undefined && rampReachedAt <= rampEnd + 1000);
   if (rampUp > 0) {
     console.log(`Ramp target: ${workersStarted}/${concurrency} workers started${rampReachedAt ? ` | full concurrency reached after ${((rampReachedAt - begin) / 1000).toFixed(2)}s` : ' | full concurrency not reached'}`);

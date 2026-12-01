@@ -117,6 +117,7 @@ resource "aws_ecs_task_definition" "app" {
       { name = "HOST", value = "0.0.0.0" },
       { name = "PORT", value = tostring(local.app_port) },
       { name = "INFLIGHT_METRICS_ENABLED", value = "1" },
+      { name = "DIAGNOSTICS_ENABLED", value = "1" },
       { name = "LOG_LEVEL", value = "warn" },
     ]
 

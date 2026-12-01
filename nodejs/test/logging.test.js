@@ -225,3 +225,179 @@ test('silent log level suppresses output while preserving responses and request 
 test('invalid log levels fail with a configuration error', () => {
   assert.throws(() => buildServer({ logLevel: 'verbose' }), /LOG_LEVEL/);
 });
+
+function diagnosticStream() {
+  const records = [];
+  const stream = new Writable({
+    write(chunk, _encoding, done) {
+      records.push(JSON.parse(chunk.toString()));
+      done();
+    },
+  });
+  return { records, stream };
+}
+
+test('health diagnostics log arrival and one completion with a safe ALB Root', async (t) => {
+  const { records, stream } = diagnosticStream();
+  const app = buildServer({
+    logLevel: 'warn', metricsEnabled: false, diagnosticsEnabled: true,
+    metricsStream: stream, diagnosticsStream: stream,
+  });
+  t.after(() => app.close());
+  let rawResponse;
+  app.addHook('onRequest', async (request, reply) => {
+    if (request.raw.url?.split('?')[0] === '/healthz') rawResponse = reply.raw;
+  });
+  const root = '1-12345678-1234567890abcdef12345678';
+  const response = await app.inject({
+    method: 'GET', url: '/healthz?token=private-query',
+    headers: { 'x-amzn-trace-id': `Root=${root};Parent=private-parent` },
+  });
+  rawResponse.emit('close');
+
+  assert.equal(response.statusCode, 200);
+  assert.deepEqual(records.map((record) => record.kind), ['healthz_start', 'healthz_end']);
+  assert.equal(records[0].reqId, records[1].reqId);
+  assert.match(records[0].reqId, UUID);
+  assert.equal(records[0].traceRoot, root);
+  assert.equal(records[1].traceRoot, root);
+  assert.equal(records[1].outcome, 'finished');
+  assert.equal(records[1].statusCode, 200);
+  assert.ok(records[1].durationMs >= 0);
+  assert.ok(!JSON.stringify(records).includes('private-'));
+});
+
+test('aborted health checks log close once', async (t) => {
+  const { records, stream } = diagnosticStream();
+  const app = buildServer({
+    logLevel: 'silent', metricsEnabled: false, diagnosticsEnabled: true,
+    metricsStream: stream, diagnosticsStream: stream,
+  });
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  let arrived;
+  const arrival = new Promise((resolve) => { arrived = resolve; });
+  let rawResponse;
+  app.addHook('preHandler', async (request, reply) => {
+    if (request.routeOptions.url !== '/healthz') return;
+    rawResponse = reply.raw;
+    arrived();
+    await held;
+  });
+  t.after(async () => {
+    release();
+    await app.close();
+  });
+
+  const response = app.inject({ method: 'GET', url: '/healthz' });
+  const rejected = assert.rejects(response, { code: 'LIGHT_ECONNRESET' });
+  await arrival;
+  rawResponse.emit('close');
+  release();
+  await rejected;
+  rawResponse.emit('finish');
+
+  assert.equal(records.filter((record) => record.kind === 'healthz_start').length, 1);
+  const ends = records.filter((record) => record.kind === 'healthz_end');
+  assert.equal(ends.length, 1);
+  assert.equal(ends[0].outcome, 'closed');
+});
+
+test('slow ping logs are capped and exclude raw trace and query input', async () => {
+  const { records, stream } = diagnosticStream();
+  const app = buildServer({
+    logLevel: 'warn', metricsEnabled: false, diagnosticsEnabled: true,
+    metricsStream: stream, diagnosticsStream: stream,
+    slowRequestMs: 0, maxSlowLogsPerInterval: 2,
+  });
+  const root = '1-12345678-1234567890abcdef12345678';
+  try {
+    for (let i = 0; i < 3; i++) {
+      const response = await app.inject({
+        method: 'GET', url: '/api/ping?token=private-query',
+        headers: {
+          'x-amzn-trace-id': i === 0
+            ? `Root=${root};Parent=private-parent`
+            : 'Root=private-trace;Parent=private-parent',
+        },
+      });
+      assert.equal(response.statusCode, 200);
+    }
+  } finally {
+    await app.close();
+  }
+
+  const slow = records.filter((record) => record.kind === 'slow_request');
+  assert.equal(slow.length, 2);
+  assert.deepEqual(slow.map((record) => record.traceRoot), [root, null]);
+  assert.ok(slow.every((record) => record.route === '/api/ping' && record.durationMs >= 0));
+  const metric = records.find((record) => record.kind === 'inflight');
+  assert.equal(metric.slowRequests, 3);
+  assert.equal(metric.slowLogsSuppressed, 1);
+  assert.ok(!JSON.stringify(records).includes('private-'));
+});
+
+test('aborted ping logs have an independent cap and count every close', async () => {
+  const { records, stream } = diagnosticStream();
+  const app = buildServer({
+    logLevel: 'silent', metricsEnabled: false, diagnosticsEnabled: true,
+    metricsStream: stream, diagnosticsStream: stream,
+    slowRequestMs: 0, maxSlowLogsPerInterval: 0, maxAbortLogsPerInterval: 1,
+  });
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  let bothArrived;
+  const arrivals = new Promise((resolve) => { bothArrived = resolve; });
+  const rawResponses = [];
+  app.addHook('preHandler', async (request, reply) => {
+    if (request.routeOptions.url !== '/api/ping') return;
+    rawResponses.push(reply.raw);
+    if (rawResponses.length === 2) bothArrived();
+    await held;
+  });
+  const root = '1-12345678-1234567890abcdef12345678';
+  try {
+    const first = app.inject({
+      method: 'GET', url: '/api/ping?token=private-query',
+      headers: { 'x-amzn-trace-id': `Root=${root};Parent=private-parent` },
+    });
+    const second = app.inject({ method: 'GET', url: '/api/ping' });
+    const rejected = Promise.all([
+      assert.rejects(first, { code: 'LIGHT_ECONNRESET' }),
+      assert.rejects(second, { code: 'LIGHT_ECONNRESET' }),
+    ]);
+    await arrivals;
+    rawResponses[0].emit('close');
+    rawResponses[1].emit('close');
+    release();
+    await rejected;
+    rawResponses[0].emit('finish');
+  } finally {
+    release();
+    await app.close();
+  }
+
+  const aborted = records.filter((record) => record.kind === 'aborted_request');
+  assert.equal(aborted.length, 1);
+  assert.equal(aborted[0].traceRoot, root);
+  assert.match(aborted[0].reqId, UUID);
+  assert.equal(aborted[0].route, '/api/ping');
+  assert.ok(aborted[0].elapsedMs >= 0);
+  const metric = records.find((record) => record.kind === 'inflight');
+  assert.equal(metric.abortedRequests, 2);
+  assert.equal(metric.abortedLogsSuppressed, 1);
+  assert.equal(metric.slowRequests, 0);
+  assert.ok(!JSON.stringify(records).includes('private-'));
+});
+
+test('fast ping requests do not emit diagnostic logs', async (t) => {
+  const { records, stream } = diagnosticStream();
+  const app = buildServer({
+    logLevel: 'warn', metricsEnabled: false, diagnosticsEnabled: true,
+    metricsStream: stream, diagnosticsStream: stream, slowRequestMs: 1000000,
+  });
+  t.after(() => app.close());
+  const response = await app.inject({ method: 'GET', url: '/api/ping' });
+  assert.equal(response.statusCode, 200);
+  assert.deepEqual(records, []);
+});

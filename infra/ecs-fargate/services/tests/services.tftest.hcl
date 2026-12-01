@@ -119,9 +119,23 @@ run "steady_state" {
       for name in ["nodejs"] : contains(
         [for setting in one(jsondecode(aws_ecs_task_definition.app[name].container_definitions)).environment : "${setting.name}=${setting.value}"],
         "INFLIGHT_METRICS_ENABLED=1",
+        ) && contains(
+        [for setting in one(jsondecode(aws_ecs_task_definition.app[name].container_definitions)).environment : "${setting.name}=${setting.value}"],
+        "DIAGNOSTICS_ENABLED=1",
       )
     ])
-    error_message = "Enable in-flight request telemetry in the Node.js container."
+    error_message = "Enable in-flight and request-path diagnostics in the Node.js container."
+  }
+
+  assert {
+    condition = (
+      one(aws_lb.app.access_logs).enabled &&
+      one(aws_lb.app.health_check_logs).enabled &&
+      one(aws_lb.app.access_logs).bucket == aws_s3_bucket.alb_logs.bucket &&
+      one(aws_lb.app.health_check_logs).bucket == aws_s3_bucket.alb_logs.bucket &&
+      jsondecode(aws_s3_bucket_policy.alb_logs.policy).Statement[0].Principal.Service == "logdelivery.elasticloadbalancing.amazonaws.com"
+    )
+    error_message = "Enable ALB access and health-check logs in the restricted S3 bucket."
   }
 
   assert {

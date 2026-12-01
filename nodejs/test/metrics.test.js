@@ -134,3 +134,23 @@ test('closing an unfinished response decrements once even if it later finishes',
   rawResponse.emit('finish');
   await metrics.waitFor((record) => record.current === 0 && record.peak === 0);
 });
+
+test('diagnostic interval metrics include event-loop delay and log counts', async () => {
+  const metrics = captureMetrics();
+  const app = buildServer({
+    logLevel: 'silent', metricsEnabled: true, diagnosticsEnabled: true,
+    metricsIntervalMs: 50, metricsStream: metrics.stream, diagnosticsStream: metrics.stream,
+  });
+  try {
+    await app.inject({ method: 'GET', url: '/api/ping' });
+    const record = await metrics.waitFor((item) => item.kind === 'inflight' && item.eventLoopLagP99Ms !== null);
+    assert.ok(record.eventLoopLagP99Ms >= 0);
+    assert.ok(record.eventLoopLagMaxMs >= record.eventLoopLagP99Ms);
+    assert.equal(record.slowRequests, 0);
+    assert.equal(record.slowLogsSuppressed, 0);
+    assert.equal(record.abortedRequests, 0);
+    assert.equal(record.abortedLogsSuppressed, 0);
+  } finally {
+    await app.close();
+  }
+});
