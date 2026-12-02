@@ -46,7 +46,7 @@ Deploy Node.js behind a public HTTP load balancer. It starts with one Fargate ta
 
 ## Manual ECS Fargate lab
 
-A separate Node.js app starts with two Fargate tasks and scales to five. The runbook covers the first manual launch, verification, and teardown. [Manual lab runbook](infra/ecs-cicd-lab/README.md)
+A single Terraform apply builds and deploys a separate Node.js app with two Fargate tasks that can scale to five. The runbook covers launch, verification, and teardown. [Manual lab runbook](infra/ecs-cicd-lab/README.md)
 
 ## AWS lab deployment
 

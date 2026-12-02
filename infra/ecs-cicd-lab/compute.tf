@@ -1,23 +1,5 @@
 data "aws_partition" "current" {}
 
-data "aws_ecr_repository" "app" {
-  name        = local.name
-  registry_id = var.aws_account_id
-}
-
-data "aws_ecr_image" "app" {
-  registry_id     = var.aws_account_id
-  repository_name = data.aws_ecr_repository.app.name
-  image_digest    = var.image_digest
-
-  lifecycle {
-    postcondition {
-      condition     = try(contains(self.image_tags, var.release_tag), false)
-      error_message = "The ECR image digest does not have the supplied release tag."
-    }
-  }
-}
-
 resource "aws_cloudwatch_log_group" "app" {
   name              = "/ecs/${local.name}"
   retention_in_days = 7
@@ -55,7 +37,7 @@ resource "aws_iam_role_policy" "execution" {
       {
         Effect   = "Allow"
         Action   = ["ecr:BatchCheckLayerAvailability", "ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer"]
-        Resource = data.aws_ecr_repository.app.arn
+        Resource = aws_ecr_repository.app.arn
       },
       {
         Effect   = "Allow"
@@ -89,7 +71,7 @@ resource "aws_ecs_task_definition" "app" {
 
   container_definitions = jsonencode([{
     name                   = local.name
-    image                  = "${data.aws_ecr_repository.app.repository_url}@${data.aws_ecr_image.app.image_digest}"
+    image                  = "${aws_ecr_repository.app.repository_url}@${data.aws_ecr_image.app.image_digest}"
     essential              = true
     readonlyRootFilesystem = true
     stopTimeout            = 45
@@ -98,7 +80,7 @@ resource "aws_ecs_task_definition" "app" {
     portMappings = [{ containerPort = local.app_port, protocol = "tcp" }]
     environment = [
       { name = "PORT", value = tostring(local.app_port) },
-      { name = "RELEASE_TAG", value = var.release_tag },
+      { name = "RELEASE_TAG", value = local.app_image_tag },
     ]
 
     logConfiguration = {

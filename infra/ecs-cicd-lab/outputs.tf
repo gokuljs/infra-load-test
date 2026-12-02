@@ -1,3 +1,8 @@
+output "repository_url" {
+  description = "Private ECR repository URL for the lab app."
+  value       = aws_ecr_repository.app.repository_url
+}
+
 output "app_url" {
   description = "HTTP base URL of the lab app."
   value       = "http://${aws_lb.app.dns_name}"
@@ -24,6 +29,6 @@ output "image_digest" {
 }
 
 output "release_tag" {
-  description = "ECR tag configured for the lab service by Terraform."
-  value       = var.release_tag
+  description = "ECR tag generated from the lab app build inputs."
+  value       = local.app_image_tag
 }
