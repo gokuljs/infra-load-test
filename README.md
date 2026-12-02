@@ -44,6 +44,10 @@ The package lockfile pins `light-my-request` to a Node.js 20-compatible release;
 
 Deploy Node.js behind a public HTTP load balancer. It starts with one Fargate task and can scale to four. The runbook covers deployment, load testing, and teardown. [ECS Fargate runbook](infra/ecs-fargate/README.md)
 
+## Manual ECS Fargate lab
+
+A separate Node.js app starts with two Fargate tasks and scales to five. The runbook covers the first manual launch, verification, and teardown. [Manual lab runbook](infra/ecs-cicd-lab/README.md)
+
 ## AWS lab deployment
 
 From the repository root, run Terraform with the AWS CLI configured for the lab account and Docker installed with Buildx available. When a build is needed on macOS, the publish script starts Docker Desktop automatically for the local `desktop-linux` or `default` context and allows up to 120 seconds for startup. It verifies the engine is ready before building. Set up Docker Desktop once before the first apply, including any initial prompts.
