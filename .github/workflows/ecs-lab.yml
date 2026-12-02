@@ -1,0 +1,165 @@
+name: ECS lab CI/CD
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    name: Check application and scripts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: nodejs/package-lock.json
+
+      - name: Check syntax and run tests
+        run: |
+          node --check apps/ecs-cicd-lab/server.js
+          bash -n scripts/publish-image.sh
+          npm --prefix nodejs ci
+          npm --prefix nodejs test
+          node --test scripts/*.test.js
+
+  deploy:
+    name: Deploy ECS lab
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    concurrency:
+      group: ecs-lab-main
+      queue: max
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_ACCOUNT_ID: '837284256699'
+      AWS_REGION: us-east-1
+      AWS_PAGER: ''
+      LAB_NAME: 1million-ecs-cicd-lab
+      DEPLOY_ROLE_ARN: ${{ vars.ECS_LAB_DEPLOY_ROLE_ARN }}
+      APP_URL: ${{ vars.ECS_LAB_URL }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check that this run is for the latest main commit
+        id: latest
+        run: |
+          main_sha=$(git ls-remote --exit-code origin refs/heads/main | cut -f1)
+          if [[ "$main_sha" != "$GITHUB_SHA" ]]; then
+            printf '%s\n' 'A newer main commit superseded this run.'
+            exit 0
+          fi
+
+          : "${DEPLOY_ROLE_ARN:?Set the ECS_LAB_DEPLOY_ROLE_ARN repository variable}"
+          : "${APP_URL:?Set the ECS_LAB_URL repository variable}"
+          printf 'deploy=true\n' >> "$GITHUB_OUTPUT"
+
+      - name: Assume the AWS deploy role
+        if: steps.latest.outputs.deploy == 'true'
+        uses: aws-actions/configure-aws-credentials@v6.3.1
+        with:
+          role-to-assume: ${{ env.DEPLOY_ROLE_ARN }}
+          role-session-name: ecs-lab-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+          allowed-account-ids: ${{ env.AWS_ACCOUNT_ID }}
+
+      - name: Publish and smoke-test the exact image
+        id: image
+        if: steps.latest.outputs.deploy == 'true'
+        run: |
+          registry="$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com"
+          repository="$registry/$LAB_NAME"
+          digest=$(APP_ECR_REPOSITORY_URL="$repository" \
+            APP_IMAGE_CONTEXT="$GITHUB_WORKSPACE/apps/ecs-cicd-lab" \
+            APP_IMAGE_TAG="git-$GITHUB_SHA" \
+            bash scripts/publish-image.sh --digest-only)
+          image="$repository@$digest"
+
+          aws ecr get-login-password --region "$AWS_REGION" |
+            docker login --username AWS --password-stdin "$registry"
+          container=$(docker run --detach --platform linux/amd64 --publish 127.0.0.1::3000 \
+            --read-only --env "RELEASE_TAG=$GITHUB_SHA" "$image")
+          trap 'docker rm --force "$container" >/dev/null' EXIT
+          address=$(docker port "$container" 3000/tcp)
+          url="http://$address"
+
+          curl -fsS --max-time 5 --retry 10 --retry-all-errors --retry-delay 1 "$url/healthz" |
+            jq -e '.status == "ok"'
+          curl -fsS --max-time 5 "$url/version" |
+            jq -e --arg sha "$GITHUB_SHA" '.version == $sha'
+          curl -fsS --max-time 5 "$url/" |
+            jq -e --arg sha "$GITHUB_SHA" '
+              .version == $sha and (.products | type == "array") and
+              .count == (.products | length) and .count > 0
+            '
+          printf 'uri=%s\n' "$image" >> "$GITHUB_OUTPUT"
+
+      - name: Select the active task definition if main is still current
+        id: service
+        if: steps.latest.outputs.deploy == 'true'
+        run: |
+          aws ecs wait services-stable --cluster "$LAB_NAME" --services "$LAB_NAME"
+          definition=$(aws ecs describe-services --cluster "$LAB_NAME" --services "$LAB_NAME" \
+            --query 'services[0].taskDefinition' --output text)
+          [[ "$definition" == "arn:aws:ecs:$AWS_REGION:$AWS_ACCOUNT_ID:task-definition/$LAB_NAME:"* ]]
+
+          main_sha=$(git ls-remote --exit-code origin refs/heads/main | cut -f1)
+          if [[ "$main_sha" != "$GITHUB_SHA" ]]; then
+            printf '%s\n' 'A newer main commit superseded this image before deployment.'
+            exit 0
+          fi
+          printf 'definition=%s\n' "$definition" >> "$GITHUB_OUTPUT"
+
+      - name: Render the task definition with the new image digest
+        id: render
+        if: steps.service.outputs.definition != ''
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition-arn: ${{ steps.service.outputs.definition }}
+          container-name: ${{ env.LAB_NAME }}
+          image: ${{ steps.image.outputs.uri }}
+          environment-variables: RELEASE_TAG=${{ github.sha }}
+
+      - name: Roll out the task definition
+        id: rollout
+        if: steps.service.outputs.definition != ''
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.render.outputs.task-definition }}
+          cluster: ${{ env.LAB_NAME }}
+          service: ${{ env.LAB_NAME }}
+          wait-for-service-stability: true
+          wait-for-minutes: 15
+          wait-max-delay-seconds: 15
+
+      - name: Verify the completed revision and live endpoints
+        if: steps.service.outputs.definition != ''
+        env:
+          EXPECTED_DEFINITION: ${{ steps.rollout.outputs.task-definition-arn }}
+        run: |
+          : "${EXPECTED_DEFINITION:?The rollout did not return a task definition ARN}"
+          aws ecs describe-services --cluster "$LAB_NAME" --services "$LAB_NAME" --output json |
+            jq -e --arg definition "$EXPECTED_DEFINITION" '
+              any(.services[0].deployments[];
+                .status == "PRIMARY" and .taskDefinition == $definition and .rolloutState == "COMPLETED")
+            '
+
+          curl -fsS --max-time 5 --retry 3 --retry-all-errors "${APP_URL%/}/healthz" |
+            jq -e '.status == "ok"'
+          curl -fsS --max-time 5 --retry 3 --retry-all-errors "${APP_URL%/}/version" |
+            jq -e --arg sha "$GITHUB_SHA" '.version == $sha'
